@@ -8,6 +8,18 @@
 #include <thread>
 #include <chrono>
 
+// ============================================================
+// [AUD] 文件内单调毫秒时钟
+// 原委：工程没有全局 nowMs()（各处取时间都是内联 chrono），
+// 审计汇总需要一个毫秒节拍，就地补一个文件内 helper。
+// 原理：steady_clock 单调不受系统时间跳变影响；无锁无状态，
+// 任意线程可调。
+// ============================================================
+static inline uint64_t audNowMs() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 #ifdef _WIN32
   #pragma comment(lib, "ws2_32.lib")
   static void winsockInit() {
@@ -77,7 +89,7 @@ NetReceiver::NetReceiver(const std::string& group, uint16_t mcast_port,
             }
         }
 
-        // ★ 每个 socket rcvbuf 8MB（4 个合起来 32MB，与原来单 socket 相当）
+        // ★ 每个 socket rcvbuf 64MB（4 个合起来 256MB，与原来单 socket 相当）
         int rcvbuf = 64 * 1024 * 1024;
         setsockopt(udp_socks_[i], SOL_SOCKET, SO_RCVBUFFORCE,
                    &rcvbuf, sizeof(rcvbuf));
@@ -332,11 +344,8 @@ void NetReceiver::insertRangeLocked(uint64_t begin, uint64_t end) {
     rq_map_[begin] = end;
 }
 
-void NetReceiver::requestRetransmitNet(uint64_t begin, uint64_t end) {
-    // // 关重传
-    // return;
+void NetReceiver::requestRetransmitNet(uint64_t begin, uint64_t end, RetransReqSrc src) {
     if (begin >= end) return;
-
     if (fec_manager_) {
         uint64_t next_exp = fec_manager_->nextExpectedSeq();
         if (end <= next_exp) {
@@ -344,49 +353,65 @@ void NetReceiver::requestRetransmitNet(uint64_t begin, uint64_t end) {
             uint64_t c = net_stale_drops.fetch_add(1, std::memory_order_relaxed);
             if (c < 5 || c % 500 == 0) {
                 LOG_DEBUG("[REQ-STALE-DROP] begin=%llu end=%llu next_exp=%llu (count=%llu)",
-                          (unsigned long long)begin,
-                          (unsigned long long)end,
-                          (unsigned long long)next_exp,
-                          (unsigned long long)(c + 1));
+                    (unsigned long long)begin, (unsigned long long)end,
+                    (unsigned long long)next_exp, (unsigned long long)(c + 1));
             }
             return;
         }
+        // ============================================================
+        // [C2] stale 半边钳制 —— [AUD-NR3] 销账
+        // 原委：原实现只丢 end<=next_exp 的"整段陈旧"；begin<next_exp<end
+        // 的半陈旧区间原样入队——已提交前缀被反复请求，白占响应窗口。
+        // 原理：请求区间与 [next_exp, ∞) 求交。正确性无损：receivedMask
+        // 去重兜底，这里纯粹是不浪费请求预算。
+        // ============================================================
+        if (begin < next_exp) begin = next_exp;
     }
-
     retrans_reqs_.fetch_add(1, std::memory_order_relaxed);
     retrans_requested_msgs_.fetch_add(end - begin, std::memory_order_relaxed);
-
     std::lock_guard<std::mutex> lk(rq_mu_);
-
-    // ---- [P0-E] 高水位保护 ----
+    // ---- [P0-E] 高水位保护（深度上限保留 256）----
     //   原委：TCP 响应慢于请求产生时 rq_map_ 无限膨胀，最旧请求落到
     //   WAL floor 之下（发送端查不到，只回 hole），白白占响应窗口。
     //   原理：深度超 256 时丢最旧 1/4（begin 最小）。丢弃的 seq 后续
     //   会被 gap 事件重新触发，是"降优先级"不是"永久丢失"。
+    // ---- [P0-E]/[C3] ++dropped 修复 ----
     constexpr size_t RQ_DEPTH_CAP = 256;
     if (rq_map_.size() >= RQ_DEPTH_CAP) {
         const size_t to_drop = rq_map_.size() / 4;
         size_t dropped = 0;
         uint64_t dropped_msgs = 0;
-        auto it = rq_map_.begin();
-        while (it != rq_map_.end() && dropped < to_drop) {
+        // [C3] 溢出方向修正：丢最旧 → 丢最新（[AUD-NR5]/[FIX-R4] 销账）
+        // 原委：rq_map_ 按 begin 升序，begin() = 头部区域——正是 committer
+        // 卡住的洞、WAL 最先过期的数据。500k 事故回放：丢掉头部区间，
+        // 洞永远补不上。
+        // 原理：丢最新（end 端）——新缺口每秒被 gap 事件重新生成，丢了便宜；
+        // 头部区间保留优先得到服务。
+        auto it = rq_map_.end();
+        while (it != rq_map_.begin() && dropped < to_drop) {
+            --it;
             dropped_msgs += (it->second - it->first);
             it = rq_map_.erase(it);
-            ++dropped;
+            ++dropped;   // ★ [C3-修] 上一版规格笔误漏掉此行：
+                         // dropped 恒 0 → 条件永真 → 删到 map 为空，
+                         // 恰好把本改造要保护的头部区间也清掉。
+                         // erase 末元素返回 end()，--it 继续取新末元素，
+                         // 无迭代器失效。
         }
         static std::atomic<uint64_t> rq_overflow_drops{0};
-        const uint64_t c = rq_overflow_drops.fetch_add(
-            dropped, std::memory_order_relaxed);
+        const uint64_t c = rq_overflow_drops.fetch_add(dropped, std::memory_order_relaxed);
         if (c < 10 || c % 100 == 0) {
-            LOG_WARN(1000, "[RQ-OVERFLOW] 深度超限 %zu，丢弃最旧 %zu 区间 "
-                     "(%llu 条 seq)，累计丢弃 %llu 区间",
-                     RQ_DEPTH_CAP, dropped,
-                     (unsigned long long)dropped_msgs,
-                     (unsigned long long)(c + dropped));
+            LOG_WARN(1000, "[RQ-OVERFLOW] 深度超限 %zu，丢弃最新 %zu 区间 "
+                "(%llu 条 seq)，累计丢弃 %llu 区间",
+                RQ_DEPTH_CAP, dropped, (unsigned long long)dropped_msgs,
+                (unsigned long long)(c + dropped));
         }
     }
-
+    // [AUD-1] 请求源审计（无宏常开：后续排查还要用）
+    aud_src_cnt_[(int)src].fetch_add(1, std::memory_order_relaxed);
+    aud_src_msgs_[(int)src].fetch_add(end - begin, std::memory_order_relaxed);
     insertRangeLocked(begin, end);
+
     rd_rq_depth_.store(rq_map_.size(), std::memory_order_relaxed);
     rq_cv_.notify_one();
 }
@@ -567,11 +592,41 @@ void NetReceiver::retransmitWorker() {
         // 复用本线程 1ms 轮询节奏，不新增线程；事件消费与请求汇入同线程，
         // rq_map_ 的 insertRangeLocked 区间合并会自动归并本泵与
         // committer（F5-3 兜底）产出的重叠区间，下游零感知。
-        gapPump();
-
+        gapPump();   // 内部 requestRetransmitNet 走默认 src=GAP
         auto requests = fec_manager_->collectRetransmitRequests();
         for (const auto& req : requests) {
-            requestRetransmitNet(req.begin, req.end);
+            // [AUD-1] committer F5-3 兜底 + checkTimeouts 重试，统一标 COMMITTER
+            requestRetransmitNet(req.begin, req.end, RetransReqSrc::COMMITTER);
+        }
+        // [AUD-1/AUD-2] 每秒汇总（你已应用的部分原样保留）
+        const uint64_t now_aud = audNowMs();   // 原来写的 nowMs() 不存在
+        if (now_aud - aud_last_ms_ >= 1000) {
+            aud_last_ms_ = now_aud;
+            uint64_t gc = aud_src_cnt_[0].exchange(0, std::memory_order_relaxed);
+            uint64_t gm = aud_src_msgs_[0].exchange(0, std::memory_order_relaxed);
+            uint64_t cc = aud_src_cnt_[1].exchange(0, std::memory_order_relaxed);
+            uint64_t cm = aud_src_msgs_[1].exchange(0, std::memory_order_relaxed);
+            uint64_t rc = aud_src_cnt_[2].exchange(0, std::memory_order_relaxed);
+            uint64_t rm = aud_src_msgs_[2].exchange(0, std::memory_order_relaxed);
+            uint64_t out = aud_req_out_.exchange(0, std::memory_order_relaxed);
+            uint64_t ge = aud_gap_evt_.exchange(0, std::memory_order_relaxed);
+            uint64_t gm2 = aud_gap_evt_msgs_.exchange(0, std::memory_order_relaxed);
+            uint64_t tail = aud_gap_tail_.exchange(0, std::memory_order_relaxed);
+            uint64_t w1 = aud_gap_w1_.exchange(0), w32 = aud_gap_w32_.exchange(0),
+                     w128 = aud_gap_w128_.exchange(0), wbig = aud_gap_wbig_.exchange(0);
+            if (gc + cc + rc + ge + out > 0) {
+                LOG_INFO("[AUD-源] 插入: gap %llu次/%llu条 committer %llu/%llu 回队 %llu/%llu | 实发REQ %llu",
+                         (unsigned long long)gc, (unsigned long long)gm,
+                         (unsigned long long)cc, (unsigned long long)cm,
+                         (unsigned long long)rc, (unsigned long long)rm,
+                         (unsigned long long)out);
+                LOG_INFO("[AUD-gap] 事件 %llu次/%llu条 | 块尾对齐 %llu (%.0f%%) | 宽度 ≤4:%llu ≤32:%llu ≤128:%llu >128:%llu",
+                         (unsigned long long)ge, (unsigned long long)gm2,
+                         (unsigned long long)tail,
+                         ge ? 100.0 * tail / ge : 0.0,
+                         (unsigned long long)w1, (unsigned long long)w32,
+                         (unsigned long long)w128, (unsigned long long)wbig);
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -603,6 +658,12 @@ void NetReceiver::retransmitSenderLoop() {
     //   否则发送端断开连接（malformed）。当前 16 == 16 刚好一致。
     //   改动任一侧时同步另一侧，否则连接被断开。
     static constexpr int MAX_RANGES = 16;
+    // ============================================================
+    // [C1] 单次请求 seq 预算：与发送端响应上限(1MB≈3925条)对齐，
+    // 按最坏 len=256 取 3072（3072×272B≈836KB<1MB，给响应头/hole 留余量）
+    // ——一次请求恰好一次完整响应，[B-4] resume 回队退化为空操作。
+    // ============================================================
+    static constexpr uint64_t REQ_SLICE_CAP = 3072;
 
     int epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
     if (epoll_fd < 0) {
@@ -644,20 +705,73 @@ void NetReceiver::retransmitSenderLoop() {
 
     while (retransmit_sender_running_.load(std::memory_order_relaxed)) {
         // ---------- 1. 抓区间 ----------
+        // ============================================================
+        // [C1] 出口切片 + 头块优先 —— [AUD-NR6] 正式修复
+        // 原委：原实现按 map 条目整段取走：insertRangeLocked 合并出的
+        // 巨区间（300k 实测 REQ total_count=210,536/ranges=1）原样上路，
+        // 响应被 1MB(≈3925 条) 截断后 resume 回队，同一巨区间反复
+        // "请求-截断-回队"：resume 推到 14.7M、发送端压制 72 条/s、
+        // rx-retwk 92% CPU 烧在巨区间上，而 99.9% 的数据早已在 ring 里。
+        // 原理：① 单次请求 total_count ≤ REQ_SLICE_CAP——一次请求 ≈
+        // 一次完整响应，resume 空转消失；② 头块优先：先取覆盖 head_exp
+        // 的区间并钳到 head_exp——committer 卡住的洞第一轮响应就补上，
+        // F5-3 每秒重发的头部区间立刻得到服务；③ 跨界区间切两段，
+        // 后半段回队复用合并。迭代器纪律：先 erase 再 insert——
+        // insertRangeLocked 的 prev 合并分支会把 remainder 并回原区间。
+        // ============================================================
         std::vector<ReqRange> batch;
         batch.reserve(MAX_RANGES);
+        const uint64_t head_exp = fec_manager_->nextExpectedSeq();
         {
             std::lock_guard<std::mutex> lk(rq_mu_);
-            auto it = rq_map_.begin();
-            while ((int)batch.size() < MAX_RANGES && it != rq_map_.end()) {
-                batch.push_back({it->first, it->second});
-                it = rq_map_.erase(it);
+            uint64_t budget = REQ_SLICE_CAP;
+            // ---- ① 头块优先：upper_bound(head_exp) 的前驱是唯一可能
+            //      覆盖 head_exp 的区间（begin <= head_exp < end）----
+            auto ub = rq_map_.upper_bound(head_exp);
+            if (ub != rq_map_.begin()) {
+                auto cand = std::prev(ub);
+                if (cand->second > head_exp) {
+                    const uint64_t b = head_exp;              // 钳到头（不请求已提交前缀）
+                    const uint64_t e = std::min(cand->second, b + budget);
+                    const uint64_t rest_end = cand->second;  // erase 前保存
+                    rq_map_.erase(cand);
+                    batch.push_back({b, e});
+
+                    // [AUD-5] 头请求时效链起点
+                    aud_head_.begin = b;
+                    aud_head_.send_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                    aud_head_.active = true;
+
+                    budget -= (e - b);
+                    if (e < rest_end) {
+                        insertRangeLocked(e, rest_end);      // 后半段回队（merge 复用）
+                    }
+                }
             }
+            // ---- ② 其余按 begin 升序补位，预算耗尽即停 ----
+            // 切剩的后半段至多一个（预算恰在此耗尽即停），延迟到循环外
+            // 插回——避免 insertRangeLocked 合并相邻条目使迭代器失效。
+            uint64_t rem_begin = 0, rem_end = 0;
+            bool has_rem = false;
+            auto it = rq_map_.begin();
+            while ((int)batch.size() < MAX_RANGES && budget > 0 && it != rq_map_.end()) {
+                const uint64_t b = it->first;
+                const uint64_t e = it->second;
+                it = rq_map_.erase(it);
+                if (e - b > budget) {
+                    const uint64_t cut = b + budget;
+                    batch.push_back({b, cut});
+                    rem_begin = cut; rem_end = e; has_rem = true;
+                    budget = 0;
+                } else {
+                    batch.push_back({b, e});
+                    budget -= (e - b);
+                }
+            }
+            if (has_rem) insertRangeLocked(rem_begin, rem_end);
+
             rd_rq_depth_.store(rq_map_.size(), std::memory_order_relaxed);
-        }
-        if (batch.empty()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            continue;
         }
 
         // ---------- 2. 过滤过期 + WAL floor 裁剪 ----------
@@ -701,6 +815,14 @@ void NetReceiver::retransmitSenderLoop() {
                 for (const auto& r : fresh) {
                     insertRangeLocked(r.begin, r.end);
                 }
+                // [AUD-1] 回队计入 REQUEUE 源（整批 fresh 全放回：
+                // 段数=fresh.size()，条数=各段宽度之和——就地算，无占位符）
+                {
+                    uint64_t rq_cnt = 0, rq_msgs = 0;
+                    for (const auto& r : fresh) { ++rq_cnt; rq_msgs += (r.end - r.begin); }
+                    aud_src_cnt_[2].fetch_add(rq_cnt, std::memory_order_relaxed);
+                    aud_src_msgs_[2].fetch_add(rq_msgs, std::memory_order_relaxed);
+                }
                 rd_rq_depth_.store(rq_map_.size(), std::memory_order_relaxed);
             }
             rd_req_timed_out_.fetch_add(1, std::memory_order_relaxed);
@@ -723,7 +845,16 @@ void NetReceiver::retransmitSenderLoop() {
                 for (const auto& r : fresh) {
                     insertRangeLocked(r.begin, r.end);
                 }
+                // [AUD-1] 回队计入 REQUEUE 源（整批 fresh 全放回：
+                // 段数=fresh.size()，条数=各段宽度之和——就地算，无占位符）
+                {
+                    uint64_t rq_cnt = 0, rq_msgs = 0;
+                    for (const auto& r : fresh) { ++rq_cnt; rq_msgs += (r.end - r.begin); }
+                    aud_src_cnt_[2].fetch_add(rq_cnt, std::memory_order_relaxed);
+                    aud_src_msgs_[2].fetch_add(rq_msgs, std::memory_order_relaxed);
+                }
                 rd_rq_depth_.store(rq_map_.size(), std::memory_order_relaxed);
+
                 rd_req_timed_out_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
@@ -761,10 +892,21 @@ void NetReceiver::retransmitSenderLoop() {
             for (const auto& r : fresh) {
                 insertRangeLocked(r.begin, r.end);
             }
+            // [AUD-1] 回队计入 REQUEUE 源（整批 fresh 全放回：
+            // 段数=fresh.size()，条数=各段宽度之和——就地算，无占位符）
+            {
+                uint64_t rq_cnt = 0, rq_msgs = 0;
+                for (const auto& r : fresh) { ++rq_cnt; rq_msgs += (r.end - r.begin); }
+                aud_src_cnt_[2].fetch_add(rq_cnt, std::memory_order_relaxed);
+                aud_src_msgs_[2].fetch_add(rq_msgs, std::memory_order_relaxed);
+            }
             rd_rq_depth_.store(rq_map_.size(), std::memory_order_relaxed);
+
             rd_req_timed_out_.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
+
+        aud_req_out_.fetch_add(1, std::memory_order_relaxed);   // [AUD-1] 实发计数
 
         const uint64_t total_end = fresh.back().end;
         (void)total_end;   // 保留语义对照；实际回队按 fresh 逐段计算
@@ -1037,6 +1179,17 @@ void NetReceiver::retransmitSenderLoop() {
             // buffer 里残存的旧字节自然丢弃，不会误当作新响应解析。
         }
 
+        // [AUD-5] 头请求时效：响应是否及时回来、带回多少条
+        if (aud_head_.active) {
+            LOG_INFO("[AUD-头] 头请求 begin=%llu 响应 %llu 条 耗时 %lld ms %s",
+                     (unsigned long long)aud_head_.begin, (unsigned long long)got,
+                     (long long)(std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch()).count()
+                         - aud_head_.send_us) / 1000,
+                     aborted ? "（中止）" : "");
+            aud_head_.active = false;
+        }
+
         // ============================================================
         // 8. 统一回队
         //   原代码在 6 处 abort 分支各写一遍 insertRangeLocked，
@@ -1047,20 +1200,28 @@ void NetReceiver::retransmitSenderLoop() {
         // ============================================================
         {
             std::lock_guard<std::mutex> lk(rq_mu_);
+            uint64_t rq_cnt = 0, rq_msgs = 0;   // [AUD-1] 逐段累计实际回队量
             if (aborted) {
                 for (const auto& r : fresh) {
                     insertRangeLocked(r.begin, r.end);
+                    ++rq_cnt;
+                    rq_msgs += (r.end - r.begin);
                 }
             } else {
                 // [B-4] 逐段求交：fresh 不连续时，单一 [resume_seq, total_end)
-                //       会把从未请求过的中间段也算进去
+                // 会把从未请求过的中间段也算进去
                 for (const auto& r : fresh) {
                     const uint64_t b = std::max(r.begin, resume_seq);
                     if (b < r.end) {
                         insertRangeLocked(b, r.end);
+                        ++rq_cnt;
+                        rq_msgs += (r.end - b);
                     }
                 }
             }
+            // [AUD-1] 回队计入 REQUEUE 源（按实际放回的段数/条数）
+            aud_src_cnt_[2].fetch_add(rq_cnt, std::memory_order_relaxed);
+            aud_src_msgs_[2].fetch_add(rq_msgs, std::memory_order_relaxed);
             rd_rq_depth_.store(rq_map_.size(), std::memory_order_relaxed);
         }
 

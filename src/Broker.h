@@ -13,17 +13,11 @@
 
 #include "WAL.h"
 #include "Logger.h"
-#include "NetSender.h"
-#include "NetReceiver.h"
 #include "MultiTierRingBuffer.h"
 #include "AdaptiveSubscriber.h"
-#include "DataFetcher.h"
 #include "LockFreeQueue.h"
 #include "CorePlanner.h"
 #include "PlatformUtil.h"
-
-// 前向声明
-class DataFetcher;
 
 // ============================================================
 // Broker —— 发布、排序、WAL 异步写入、订阅者管理
@@ -33,9 +27,12 @@ class DataFetcher;
 // ============================================================
 class Broker {
 public:
-    Broker(const std::string& wal_path, 
-           MultiTierRingBuffer& ring,
-           bool enable_wal_pipeline = true);          // [修改点4]
+    // [WAL-1] WAL 一等化：Broker 不再拥有 WAL，改为注入。
+    // 发送端：组合根 NetSender 持有 WAL 并注入（wal 非空 ⇒ 管线启用）。
+    // 接收端：缺省 nullptr ⇒ 不建段文件、不起 writer/wal/minSeq 线程。
+    // 原 enable_wal_pipeline 布尔开关退役——模式由类型事实决定。
+    Broker(MultiTierRingBuffer& ring, WAL* wal = nullptr);
+
     ~Broker();
 
     void startAll();
@@ -65,23 +62,13 @@ public:
         return subs_;
     }
 
-    inline void setDataFetcher(DataFetcher* fetcher) { data_fetcher_ = fetcher; }
-    inline void setNetReceiver(NetReceiver* nr) { net_receiver_ = nr; }
-
     inline MultiTierRingBuffer& getRing() { return ring_; }
-    inline WAL& getWAL() { return *wal_; }  // 仅发送端调用
 
     // ---------- 统计查询 ----------
     inline uint64_t publishCount() const { return publish_cnt_.load(std::memory_order_relaxed); }
     inline uint64_t fragmentCount() const { return frag_cnt_.load(std::memory_order_relaxed); }
     
     void updateWALMinReadSeq();
-
-    // [修改点1] 下游进度由 Broker 自持，publish 不再触碰 DataFetcher 对象。
-    // 原委：旧背压读 data_fetcher_->readSeq()，解除条件依赖 fetcher 持续消费；
-    // 持续运行模式下 fetcher 先停 → publish 永久自旋；先析构 → 悬垂指针。
-    // 要改使用方式, 当前是直接给 DataFetcher 暴露引用, 改成函数读写
-    std::atomic<uint64_t>& downstreamSeq() { return downstream_seq_; }
     
     inline void enableDownstreamBackpressure() { backpressure_enabled_.store(true, std::memory_order_release); }
 private:
@@ -157,15 +144,16 @@ private:
 
     // ---- ringBuffer ----
     MultiTierRingBuffer& ring_;
-    std::unique_ptr<WAL> wal_;  // [修改点5] 原为值成员
+    // private 成员区，原 std::unique_ptr<WAL> wal_; 替换为：
+    // [WAL-1] 不拥有：生命周期由组合根（NetSender::wal_owner_）保证——
+    // 声明序 wal_owner_ 先于 broker_ ⇒ 析构逆序里 WAL 后亡，
+    // Broker 的线程 join/排水永远发生在 WAL 收尾之前。
+    WAL* wal_ = nullptr;
+
     std::vector<std::unique_ptr<AdaptiveSubscriber>> subs_;
     std::atomic<bool> running_;
 
-    std::atomic<uint64_t> downstream_seq_{0};
     std::atomic<bool> backpressure_enabled_{false};
-    // data_fetcher_ / setDataFetcher 保留兼容，publish 不再使用
-    DataFetcher* data_fetcher_ = nullptr;
-    NetReceiver* net_receiver_;
 
     std::atomic<uint64_t> publish_cnt_{0};   // 保留：发布**消息**条数（分片也算 1 条）
     std::atomic<uint64_t> frag_cnt_{0};      // ★ 新增：发布的**片**数

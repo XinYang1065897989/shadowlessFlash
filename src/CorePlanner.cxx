@@ -79,16 +79,19 @@ void CorePlanner::initDefault() {
 //   解析形如 "0,8" 或 "0-1" 或 "0,8,16,24" 的列表
 //   失败时退化为"每个逻辑核独立"
 // ============================================================
-namespace {
-
-std::vector<int> parseCpuList(const std::string& s) {
+// ============================================================
+// [D1-2] parseCpuList —— 由匿名命名空间提升为公开静态方法
+// 原实现原样搬入，唯一改动是作用域与链接（见 [D1-1]）。
+// 解析格式不变：支持 "0-6,16-22"（逗号分隔 + 区间写法），
+// 兼容 "0,8"、"0-1" 等 sysfs thread_siblings_list 的所有形态。
+// ============================================================
+std::vector<int> CorePlanner::parseCpuList(const std::string& s) {
     std::vector<int> result;
     size_t start = 0;
     while (start < s.size()) {
         size_t comma = s.find(',', start);
-        std::string token = (comma == std::string::npos)
-                            ? s.substr(start)
-                            : s.substr(start, comma - start);
+        std::string token = (comma == std::string::npos) ? s.substr(start)
+                                                        : s.substr(start, comma - start);
         size_t dash = token.find('-');
         if (dash != std::string::npos) {
             int a = std::atoi(token.substr(0, dash).c_str());
@@ -104,41 +107,32 @@ std::vector<int> parseCpuList(const std::string& s) {
     return result;
 }
 
-} // anonymous namespace
-
-std::vector<std::vector<int>>
-CorePlanner::detectSMTTopology(int max_cpus) {
+std::vector<std::vector<int>> CorePlanner::detectSMTTopology(int max_cpus) {
     std::vector<std::vector<int>> result;
     std::set<std::string> seen;
-
     for (int cpu = 0; cpu < max_cpus; ++cpu) {
-        std::string path = "/sys/devices/system/cpu/cpu"
-                         + std::to_string(cpu)
-                         + "/topology/thread_siblings_list";
+        std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu)
+                          + "/topology/thread_siblings_list";
         std::ifstream f(path);
         if (!f) continue;
-
         std::string line;
         std::getline(f, line);
-        while (!line.empty() && (line.back() == '\n' || line.back() == '\r'
-                                || line.back() == ' ')) {
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) {
             line.pop_back();
         }
         if (line.empty()) continue;
         if (seen.count(line)) continue;
         seen.insert(line);
-
-        auto siblings = parseCpuList(line);
+        // [D1-3] 调用点跟随迁移：匿名命名空间版本已删除
+        auto siblings = CorePlanner::parseCpuList(line);
         if (!siblings.empty()) {
             result.push_back(siblings);
         }
     }
-
     std::sort(result.begin(), result.end(),
               [](const std::vector<int>& a, const std::vector<int>& b) {
                   return a.front() < b.front();
               });
-
     return result;
 }
 
@@ -337,7 +331,7 @@ std::vector<int> CorePlanner::acquirePool(CoreRole role, const std::string& tag)
 
     auto it = assigned_pool_.find((int)role);
     if (it != assigned_pool_.end()) {
-        return it->second;
+        return it->second;   // 池按 role 缓存：先到者定核，后来者直接命中
     }
 
     int budget = poolBudgetOf(role);
@@ -346,13 +340,26 @@ std::vector<int> CorePlanner::acquirePool(CoreRole role, const std::string& tag)
     size_t total_logical = 0;
     for (auto& pc : physical_cores_) total_logical += pc.size();
     int used = (int)used_cores_.size();
-    int available = (int)total_logical - used;
 
+    // ============================================================
+    // [C4-1] exclusive_reserve 从"只打印"变"真执法"
+    // 原委：500k/300k 两轮日志均自证
+    //   "no core for pool TCP_RETRANS ... (available=0 reserve=4)"
+    // ——reserve=4 只进了日志，从未参与 available 计算。池子（encoder/
+    // background）与独占把核吃光后，最后一个来申请的 TCP_RETRANS
+    // 必然拿 0，发送端重传 worker 无核漂移整个运行期。
+    // 原理：available 扣除 reserve，给晚到的关键申请留白。
+    // 定向豁免：TCP_RETRANS 自身不扣（它就是 reserve 要保护的对象，
+    // 否则它也被自己的预留挡在门外）。其余池（encoder/background）
+    // 不得再吃掉 reserve。available 可为负 → max(0,...) 已兜底。
+    // ============================================================
+    const int reserve = (role == CoreRole::TCP_RETRANS_POOL) ? 0 : cfg_.exclusive_reserve;
+    int available = (int)total_logical - used - reserve;
     int actual = std::min(budget, std::max(0, available));
+
     if (actual <= 0) {
         LOG_WARN("[CorePlanner] no core for pool %s tag=%s (available=%d reserve=%d)",
-                 roleName(role), tag.c_str(), available,
-                 cfg_.exclusive_reserve);
+                 roleName(role), tag.c_str(), available, cfg_.exclusive_reserve);
         return {};
     }
 
@@ -366,11 +373,9 @@ std::vector<int> CorePlanner::acquirePool(CoreRole role, const std::string& tag)
     assigned_pool_[(int)role] = result;
 
     std::string line = "[CorePlanner] pool " + std::string(roleName(role))
-                     + " tag=" + tag + " → " + std::to_string(result.size())
-                     + " cores:";
+                       + " tag=" + tag + " → " + std::to_string(result.size()) + " cores:";
     for (int c : result) line += " " + std::to_string(c);
     LOG_INFO("%s", line.c_str());
-
     return result;
 }
 

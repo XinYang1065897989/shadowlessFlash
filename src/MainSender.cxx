@@ -31,8 +31,29 @@ static const uint16_t MCAST_PORT = 5000;
 static const uint16_t TCP_PORT   = 6000;
 static const int SEND_COUNT      = 30000000;
 static const double TARGET_RATE  = 500000.0;
-static const int PUBLISHER_THREADS = 4;
-// ================================
+static const int PUBLISHER_THREADS = 2;   // [D3-提前] 4→2
+
+// ============================================================
+// [D1-5] 发送端物理核域（编译期常量，取代环境变量方案）
+// 原委：用户决策不用环境变量。域跟二进制走有三个好处——
+//  ① 部署不可变：不存在 shell 漏设/错设的可能（上一版 TX/RX
+//    一字母之差就让 D1 全盘失效，这类错误在编译期常量下
+//    于 code review 显形，而不是埋在运行环境里）；
+//  ② 两侧常量各自命名 TX_/RX_，名字即身份，不可能互换；
+//  ③ 换机器时改此行重编，与 MCAST_GROUP/SEND_COUNT 同区可见。
+// 划法（16 物理核 / 32 逻辑核，i 与 i+16 为 SMT 兄弟，core 0 留白）：
+//   发送域 "1-6,16-22" = 13 逻辑槽：
+//     tcp1 + pub×2([D3-提前]) + fetcher1 + processor1 + senderLoop×4
+//     + writer1 + wal1 + encoder池2 = 13 恰好装满
+//     background 池拿 0 核 → 不绑（低负载，可浮）
+//   接收域 "7-15,23-31" = 18 逻辑槽（定义在 MainReceiver.cxx），
+//   两域无交集且无 SMT 兄弟关系。
+// ============================================================
+static const char* TX_CORE_DOMAIN = "1-6,16-22";
+// 原委：13 槽域装不下 pub×4 + 全部热线程（需求 15 > 13），
+// writer/wal/background 会变浮动线程漂进接收域——跨域干扰回归。
+// pub×2 后恰好 13=13 装满；150k msg/s/线程的 publishChain 才 ~15% 负载，
+// 余量巨大（Phase 3 本来就要修，这里被域预算提前拉动）。
 
 int main() {
     struct sigaction sa{}; 
@@ -41,19 +62,75 @@ int main() {
     // ---------- CorePlanner 初始化 ----------
     {
         CorePlanner::Config cfg;
-        cfg.reserved_cores       = {0};
-        // ★ P1-1: 核心隔离。发送端只用 1..15（8 个物理核的第一超线程）。
-        //   接收端用 16..31（8 个物理核的第二超线程）。
-        //   假设 SMT 拓扑：物理核 N 的逻辑核是 {N, N+16}（x86 常见）。
-        //   如果实际拓扑不同，需按 /sys/devices/system/cpu/cpuN/topology/
-        //   thread_siblings_list 调整。
-        cfg.domain_cores         = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};  // 15 核
-        cfg.encoder_pool_size    = 2;
-        cfg.decode_pool_size     = 0;
-        cfg.background_pool_size = 1;
-        cfg.exclusive_reserve    = 4;
-        cfg.smt_aware            = false;   // WSL2 vCPU 同质，SMT 感知无意义
+
+        // [BUGFIX-6] smt_aware 显式关闭，与注释声明对齐。
+        // 原委：Config 默认 smt_aware=true，之前两个 main 从未显式设置，
+        // 注释说"保持 false"而代码走 true——WSL2 的 sysfs 拓扑检测不可信
+        // （日志曾现 physical=16/logical=16 自相矛盾），
+        // 手动域（domain_cores）是确定性方案，拓扑分组只在域内排序生效。
+        cfg.smt_aware = false;
+
+        // [BUGFIX-5] 池尺寸回归修复：恢复 300k 日志实值。
+        // 原委：本段重写时丢了旧值、落到 Config 默认（encoder 8）。
+        // 13 逻辑槽的发送域里，encoder 预算 8 会一口抢走所有余量，
+        // 把 senderLoop/writer/wal 挤成无核——浮动线程会漂进接收域，
+        // 跨进程干扰原样回归。
+        // 域内预算核算（13 槽）：
+        //   tcp1 + pub×2 + fetcher1 + processor1
+        //   + senderLoop×4 + writer1 + wal1 + encoder池2 = 13 恰好装满
+        //   background 池(1) 拿 0 核 → 不绑（低负载，可浮）
+        cfg.encoder_pool_size    = 2;   // 实值恢复（默认 8 是错的）
+        cfg.decode_pool_size     = 0;   // 发送端无解码线程，预算归零防误占
+        cfg.background_pool_size = 1;   // 实值恢复
+        cfg.tcp_retrans_pool_size = 1;  // [C4-2] 一个 worker 配 4 核纯浪费
+        // reserve 4 → 1：域内只需要给 TCP_RETRANS 保 1 核。
+        // 留 4 会把 encoder 池挤到 0（available=13-used-4），编码线程全浮。
+        cfg.exclusive_reserve = 1;
+
+        // ============================================================
+        // [D1-5] 核域装载：编译期常量 + 合法性自检（取代环境变量方案，
+        //         原 [BUGFIX-7] 的 <cstdlib> 需求随 getenv 一并消失）
+        // 自检原委：常量按 16 物理核机器硬编码，换机器运行时核号可能越界。
+        // 越界核号在 init() 的 in_domain 过滤里永远匹配不到任何真实核——
+        // 表现为"域内核数不足 → 后申请的线程拿不到核 → 静默退化"，
+        // 与其静默降级，不如显式校验：任一核号越界 → 整体回退全核 + WARN
+        // （不部分采纳：半个域的性能行为比没有域更难排查；
+        //   回退全核 = 恢复 D1 之前的旧行为，功能正确、性能模型回退，
+        //   WARN 一眼可见，改顶部常量重编即恢复）。
+        // 原理：parseCpuList 是纯解析不校验范围，这里补 [0, hw) 界检；
+        // hardware_concurrency 为 0（未知）时跳过界检、按常量直用
+        // （无法证伪就按声明执行——WSL2 上实测返回 32，不走此分支）。
+        // ============================================================
+        const std::vector<int> tx_dom = CorePlanner::parseCpuList(TX_CORE_DOMAIN);
+        const int hw_logical = static_cast<int>(std::thread::hardware_concurrency());
+        bool dom_valid = !tx_dom.empty();
+        if (hw_logical > 0) {
+            for (int c : tx_dom) {
+                if (c < 0 || c >= hw_logical) { dom_valid = false; break; }
+            }
+        }
+        if (dom_valid) {
+            cfg.domain_cores = tx_dom;
+        } else {
+            LOG_WARN("[D1] 核域常量 \"%s\" 与本机逻辑核数(%d)不匹配，回退全核"
+                     "（两进程将共享核域，性能模型退回 D1 之前——请修改顶部常量）",
+                     TX_CORE_DOMAIN, hw_logical);
+        }
         CorePlanner::instance().init(cfg);
+        LOG_INFO("[D1] 发送端核域: %s (%zu 逻辑核生效)",
+                 TX_CORE_DOMAIN, cfg.domain_cores.size());
+
+        // ============================================================
+        // [C4-3]（由 MainReceiver 迁入——TCP_RETRANS 是发送端角色）
+        // 重传池先于一切池化/独占申请落位（init 之后立刻）
+        // 原委：acquireExclusive 不受 reserve 约束（allocLogicalCore 不看
+        // reserve），13 槽域被 12 个独占吃满后，最晚申请的 TCP_RETRANS
+        // 必然拿 0——两轮日志的 "available=0" 就是这条路径。
+        // 原理：acquirePool 按 role 缓存（assigned_pool_），先到者定核；
+        // 这里先申请占进缓存，NetSender 里的正式调用直接命中——
+        // 顺序即优先级，零行为差异。
+        // ============================================================
+        CorePlanner::instance().acquirePool(CoreRole::TCP_RETRANS_POOL, "sender-retrans");
     }
 
     // ---------- 日志初始化 ----------
@@ -77,58 +154,31 @@ int main() {
     }
 
     // ---------- 预分配关键角色的核 ----------
+    // ---------- 预分配 Publisher 核（应用层职责；先于引擎构造，
+    //             保持与旧版一致的全局领核顺序） ----------
     {
         for (int i = 0; i < PUBLISHER_THREADS; ++i) {
             CorePlanner::instance().acquireExclusive(
                 CoreRole::PUBLISHER, "publisher-" + std::to_string(i));
         }
-        CorePlanner::instance().acquirePool(
-            CoreRole::ENCODER_POOL, "net-sender-encoder");
-        CorePlanner::instance().acquireExclusive(
-            CoreRole::DATAFETCHER, "datafetcher");
-        CorePlanner::instance().acquireExclusive(
-            CoreRole::PROCESSOR, "net-sender-processor");
-        for (int i = 0; i < 4; ++i) {
-            CorePlanner::instance().acquireExclusive(
-                CoreRole::SENDER, "net-sender-sender-" + std::to_string(i));
-        }
-        CorePlanner::instance().acquireExclusive(
-            CoreRole::WRITER, "broker-writer");
-        CorePlanner::instance().acquireExclusive(
-            CoreRole::WAL, "broker-wal");
-        CorePlanner::instance().acquirePool(
-            CoreRole::BACKGROUND_POOL, "wal-background");
     }
 
-#if USE_UNICAST
-    const char* target_ip = UNICAST_TARGET;
-    LOG_INFO("=== 发送端启动（单播模式，目标 %s:%u） ===", target_ip, MCAST_PORT);
-#else
-    const char* target_ip = MCAST_GROUP;
-    LOG_INFO("=== 发送端启动（组播模式，组播 %s:%u） ===", target_ip, MCAST_PORT);
-#endif
-    LOG_INFO("消息数: %d", SEND_COUNT);
-    LOG_INFO("目标速率: %.0f msg/s", TARGET_RATE);
-    LOG_INFO("发布线程数: %d", PUBLISHER_THREADS);
-
-    // ---------- 创建核心组件 ----------
-    MultiTierRingBuffer ring;
-    Broker broker("sender_wal.bin", ring);
-    if (!broker.getWAL().healthy()) {
+    // ---------- 创建发送端引擎（[PIPE-2]：管线即 NetSender 本体） ----------
+    NetSender::SenderConfig cfg;
+    cfg.wal_path    = "sender_wal.bin";
+    cfg.mcast_group = MCAST_GROUP;
+    cfg.mcast_port  = MCAST_PORT;
+    cfg.tcp_port     = TCP_PORT;
+    NetSender net_sender(cfg);
+    if (!net_sender.healthy()) {
         LOG_ERROR("[WAL] 初始化失败（磁盘不可写/路径无效），退出");
         log_flush();
         return 1;
     }
-
-    NetSender net_sender(target_ip, MCAST_PORT, TCP_PORT, broker.getWAL());
     net_sender.start();
-
-    DataFetcher fetcher(ring, net_sender, &broker.downstreamSeq());
-    fetcher.start();
-    // broker.setDataFetcher(&fetcher);
-    broker.enableDownstreamBackpressure();
-
-    broker.startAll();
+    Broker&               broker  = net_sender.broker();   // 仅 Publisher 装配需要
+    MultiTierRingBuffer&  ring    = net_sender.ring();
+    DataFetcher& fetcher          = net_sender.fetcher();
 
     // ---------- 启动 Publisher ----------
     int per_thread_msgs = SEND_COUNT / PUBLISHER_THREADS;
@@ -207,27 +257,10 @@ int main() {
     LOG_INFO("Publisher 完成，耗时 %.2f s，平均速率 %.2f msg/s",
              pub_elapsed, SEND_COUNT / pub_elapsed);
 
-    // ---------- 分段测量 drain ----------
-    auto drain_start = std::chrono::steady_clock::now();
-
-    LOG_INFO("[Sender] 停止 DataFetcher...");
-    fetcher.stop();
-    auto t_fetcher = std::chrono::steady_clock::now();
-
-    LOG_INFO("[Sender] 停止 NetSender（内部会 drain 剩余块）...");
+    // ---------- 分段 drain（编排已内嵌引擎，耗时统计随 stop 打印） ----------
+    LOG_INFO("[Sender] 停止引擎（fetcher 排水 → sender 排水 → broker 收尾）...");
     net_sender.stop();
-    auto t_netsender = std::chrono::steady_clock::now();
-
-    double fetcher_time =
-        std::chrono::duration<double>(t_fetcher - drain_start).count();
-    double netsender_time =
-        std::chrono::duration<double>(t_netsender - t_fetcher).count();
-    LOG_INFO("\n========== Drain 总耗时 ==========\n"
-             "  DataFetcher.stop(): %.2f s\n"
-             "  NetSender.stop():   %.2f s\n"
-             "  total:              %.2f s\n"
-             "==================================",
-             fetcher_time, netsender_time, fetcher_time + netsender_time);
+    // （旧 drain 计时块与结尾 broker.shutdown() 行删除）
 
     // ---------- 最终 FEC 统计 ----------
     LOG_INFO("\n========== FEC 统计 ==========\n"
@@ -241,15 +274,17 @@ int main() {
              (unsigned long long)net_sender.fecStats().dataPacketsSent.load(),
              (unsigned long long)net_sender.fecStats().redundantPacketsSent.load());
 
-    broker.shutdown();
-
     LOG_INFO("=== 发送端退出 ===");
-
     CorePlanner::instance().dump(std::cerr);
-
+    // ============================================================
+    // [FIX-SD3-③] 显式停 CPU 监视线程
+    // 原委：g_mon 是 static 对象，其析构（内含 stop→join）要等 main
+    // 返回后的静态析构阶段——时点在 log_flush 之后，退出路径不可控。
+    // 原理：显式 stop = 置 run_ 标志 + join（≤1 个 1s 打印周期返回），
+    // 监控线程退出时点从此确定；stop 幂等，析构阶段再调一次无害。
+    // ============================================================
+    g_mon.stop();
     Probe::instance().stop_aggregator();
-
     log_flush();
-
     return 0;
 }

@@ -23,6 +23,9 @@
 #include "ShortRS.h"
 #include "PlatformUtil.h"
 #include "GlobalConfig.h"
+#include "MultiTierRingBuffer.h"
+#include "Broker.h"
+#include "DataFetcher.h"
 
 #if defined(_WIN32)
   #include <winsock2.h>
@@ -71,8 +74,15 @@ struct SenderDataItem {
 // ============================================================
 class NetSender {
 public:
-    NetSender(const std::string& multicast_group, uint16_t mcast_port,
-              uint16_t tcp_port, WAL& wal);
+    // [PIPE-2] 引擎配置：对外构造参数
+    struct SenderConfig {
+        std::string wal_path    = "sender_wal.bin";
+        std::string mcast_group = "239.1.1.1";
+        uint16_t    mcast_port  = 5000;
+        uint16_t    tcp_port     = 6000;
+    };
+
+    explicit NetSender(const SenderConfig& cfg);
     ~NetSender();
 
     // [B-2] 末参默认 0（= FRAG_SINGLE）：老调用点无需改动，语义也正好正确
@@ -121,12 +131,28 @@ public:
         return total;
     }
 
+    // ---------- [PIPE-2] 用户面：应用层只认识 NetSender ----------
+    uint64_t publish(const void* data, uint32_t len) {   // 转发 broker
+        return broker_.publish(data, len);
+    }
+    Broker&              broker()   { return broker_; }
+    MultiTierRingBuffer& ring()     { return ring_; }
+    DataFetcher&         fetcher()  { return fetcher_; }
+    bool healthy() { return wal_.healthy(); }   // [WAL-1] 原 broker_.getWAL().healthy()
+
 private:
+    void startSenderThreads();   // [PIPE-2] 原 start() 函数体整体搬入
+    void stopSenderThreads();    // [PIPE-2] 原 stop() 函数体整体搬入
+
     // ============================================================
     // 多 sender 分片配置
     // ============================================================
     static constexpr int    NUM_SENDERS = UDP_STREAMS;
+    // [PIPE-2] 编码线程数。与 CorePlanner cfg.encoder_pool_size 对齐
+    // （mainsender: encoder_pool_size=2）。若工程已有同名常量，替换之。
+    static constexpr int    NUM_ENCODERS = 2;
     static constexpr size_t PER_SENDER_QUEUE_CAP = 512;
+    static constexpr int    SND_BUF_BYTES = 64 * 1024 * 1024;   // [审计-NS1] 请求与验真同源
     // [MODIFIED] 编码队列背压高水位。
     //   encoder 跟不上时，processorLoop 在此阈值处阻塞，
     //   防止 encode_queue_ 无界增长（每 FECBlock ≈ 10.7KB，8K 块 ≈ 87MB）。
@@ -225,7 +251,51 @@ private:
     void tcpClientLoop(socket_t fd, int slot);
     void waitAllWorkersExit();
 
-    WAL& wal_;
+    // ================================================================
+    // [PIPE-2] 管线内嵌：NetSender = 发送端引擎（组合根）。
+    // 原委：装配知识（构造序/依赖注入/生命周期/核预留）此前泄漏给
+    // MainSender（第 2 站清单⑥）；独立 SenderPipeline 文件被否——
+    // 管线没有独立存在的意义，它就是 NetSender 的身体。
+    // 声明序 = 构造序（编译器强制）：cores_ 预留 → ring_ → broker_
+    // （构造即起 writer/wal 线程，预留必须先行）→ fetcher_。
+    // 析构逆序：fetcher_ 先亡，它引用的三件都还活着。
+    // ================================================================
+    struct ReservedCores {
+        ReservedCores() {
+            CorePlanner::instance().acquirePool(
+                CoreRole::ENCODER_POOL, "net-sender-encoder");
+            CorePlanner::instance().acquireExclusive(
+                CoreRole::DATAFETCHER, "datafetcher");
+            CorePlanner::instance().acquireExclusive(
+                CoreRole::PROCESSOR, "net-sender-processor");
+            for (int i = 0; i < 4; ++i) {   // 4 = UDP_STREAMS
+                CorePlanner::instance().acquireExclusive(
+                    CoreRole::SENDER, "net-sender-sender-" + std::to_string(i));
+            }
+            CorePlanner::instance().acquireExclusive(
+                CoreRole::WRITER, "broker-writer");
+            CorePlanner::instance().acquireExclusive(
+                CoreRole::WAL, "broker-wal");
+            CorePlanner::instance().acquirePool(
+                CoreRole::BACKGROUND_POOL, "wal-background");
+        }
+    };
+    // ================================================================
+    // [PIPE-2] 管线内嵌：NetSender = 发送端引擎（组合根）。
+    // [WAL-1] WAL 一等化后声明序 = 构造序（编译器强制）：
+    //   cores_ 预留 → wal_owner_（WAL 构造要用 background 池，预留先行）
+    //   → ring_ → broker_(注入 wal_owner_.get()) → fetcher_ → wal_(引用绑定)
+    // 析构逆序：fetcher_ → broker_（join+排水 append）→ ring_ → wal_owner_
+    // （WAL 收尾 flush）——Broker 的全部 WAL 写入完成后 WAL 才析构。
+    // ================================================================
+    ReservedCores            cores_;      // ① 核预留
+    std::unique_ptr<WAL>     wal_owner_;  // ② [WAL-1] WAL 一等成员：拥有者
+    MultiTierRingBuffer      ring_;       // ③
+    Broker                   broker_;     // ④ 依赖 ring_ + wal_owner_
+    DataFetcher              fetcher_;   // ⑤ 依赖 ring_ / *this
+    // ★ 以上五个成员放在成员列表最顶部（wal_ 等既有成员之前）
+    WAL&                     wal_;       // [WAL-1] 重传读用引用，绑定 *wal_owner_
+
     socket_t tcp_listen_sock_;
     int      tcp_epoll_fd_;
     int      tcp_shutdown_eventfd_;

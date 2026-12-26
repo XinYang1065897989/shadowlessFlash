@@ -59,34 +59,41 @@ int         rolePriority(CoreRole role);
 class CorePlanner {
 public:
     struct Config {
-        int total_cores = 0;                    // 0 = auto(hardware_concurrency)
-        std::vector<int> reserved_cores;        // 留白核
-        std::vector<int> domain_cores;          // 限定核范围，空 = 全部
-
-        int encoder_pool_size    = 8;
-        int decode_pool_size     = 8;
+        int total_cores = 0; // 0 = auto(hardware_concurrency)
+        std::vector<int> reserved_cores; // 留白核
+        std::vector<int> domain_cores; // 限定核范围，空 = 全部
+        int encoder_pool_size = 8;
+        int decode_pool_size = 8;
         int background_pool_size = 2;
-        int tcp_retrans_pool_size = 4;   // [P1-4] 新增
-
-        int exclusive_reserve    = 4;
-
+        int tcp_retrans_pool_size = 4; // [P1-4] 新增
+        int exclusive_reserve = 4;
         // 是否启用 SMT 感知
         bool smt_aware = true;
     };
 
     static CorePlanner& instance();
-
     void init(const Config& cfg);
     void initDefault();
+
+    // ============================================================
+    // [D1-1] parseCpuList 提升为公开静态接口（原在 .cxx 匿名命名空间）
+    // 原委：物理核域分割（[D1]）需要两个 main 把环境变量
+    // （如 TX_CORE_DOMAIN="1-6,16-22"）解析成 cfg.domain_cores。
+    // 解析逻辑 CorePlanner.cxx 里本来就有，但藏在匿名命名空间，
+    // 外部拿不到——机制存在、接口未开，等于没有。
+    // 原理：纯函数、无状态，移出匿名命名空间不改变任何行为与性能；
+    // detectSMTTopology 的调用点同步改为 CorePlanner::parseCpuList。
+    // ============================================================
+    static std::vector<int> parseCpuList(const std::string& s);
 
     // 独占角色：返回分配到的逻辑核编号；-1 = 未绑定
     int acquireExclusive(CoreRole role, const std::string& tag);
 
     // ★ FIX (F3): 独占整个物理核（含 SMT 兄弟核）。
-    //   用于必须独占物理核的角色（如 UDP_RECV），避免兄弟核
-    //   被其它角色占用导致流水线争抢。
-    //   返回值：物理核的主逻辑核编号；-1 = 失败。
-    //   成功后，物理核的所有逻辑核都标记为 used。
+    // 用于必须独占物理核的角色（如 UDP_RECV），避免兄弟核
+    // 被其它角色占用导致流水线争抢。
+    // 返回值：物理核的主逻辑核编号；-1 = 失败。
+    // 成功后，物理核的所有逻辑核都标记为 used。
     int acquirePhysicalCore(CoreRole role, const std::string& tag);
 
     // 池化角色：返回一组逻辑核编号；空 = 未绑定
@@ -109,22 +116,16 @@ private:
     CorePlanner& operator=(const CorePlanner&) = delete;
 
     int poolBudgetOf(CoreRole role) const;
-
-    // SMT 拓扑检测
     static std::vector<std::vector<int>> detectSMTTopology(int max_cpus);
-
-    // 从拓扑中分配一个逻辑核
     int allocLogicalCore();
 
     mutable std::mutex mu_;
     Config cfg_;
-    std::unordered_map<int, std::vector<int>> assigned_exclusive_;  // role(int) → cores
+    std::unordered_map<int, std::vector<int>> assigned_exclusive_; // role(int) → cores
     std::unordered_map<int, std::vector<int>> assigned_pool_;       // role(int) → cores
     std::unordered_map<std::string, int> tag_to_core_;
-    std::unordered_map<std::string, std::vector<int>> tag_to_siblings_; // tag → 独占物理核时占用的全部逻辑核
+    std::unordered_map<std::string, std::vector<int>> tag_to_siblings_;
     bool initialized_ = false;
-
-    // SMT 拓扑 + 已分配记录
-    std::vector<std::vector<int>> physical_cores_;  // [物理核][逻辑核列表]
-    std::unordered_set<int>       used_cores_;      // 已分配的逻辑核编号
+    std::vector<std::vector<int>> physical_cores_; // [物理核][逻辑核列表]
+    std::unordered_set<int> used_cores_;           // 已分配的逻辑核编号
 };

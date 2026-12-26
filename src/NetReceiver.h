@@ -53,6 +53,12 @@
 // ============================================================
 class NetReceiver {
 public:
+    // ============================================================
+    // [AUD-1] 请求源标签（必须在 requestRetransmitNet 声明之前可见——
+    // 参数类型查找发生在声明点，不属于"完整类上下文"，放类尾编译不过）
+    // ============================================================
+    enum class RetransReqSrc : int { GAP = 0, COMMITTER = 1, REQUEUE = 2 };
+
     NetReceiver(const std::string& multicast_group, uint16_t mcast_port,
                 const std::string& sender_host, uint16_t tcp_port,
                 MultiTierRingBuffer& ring);
@@ -61,7 +67,9 @@ public:
     void start();
     void stop();
 
-    void requestRetransmitNet(uint64_t begin, uint64_t end);
+    void requestRetransmitNet(uint64_t begin, 
+                              uint64_t end,
+                              RetransReqSrc src = RetransReqSrc::GAP);
 
     // ---- 统计查询 ----
     uint64_t udpReceived() const {
@@ -206,6 +214,20 @@ private:
     // 丢弃——放大 4 倍且仅真实丢包时发生，正确性无损。
     void detectGapsInBatch(int idx, const BatchBuffer& batch, int packetCount) {
         uint64_t& lastEnd = gap_last_block_end_[idx];
+        // ============================================================
+        // [FIX-GAPV3.1] 正常跨块间距守卫 —— "疯狂重传"根因修复
+        // 原委：v3 对 [lastEnd, bmin) 全区间产事件，但本流相邻两块之间
+        // 恒隔着其余 (NUM_UDP_SOCKS-1) 个流的块——间距恒 ~96 条，
+        // 每个块边界都产一个 96 条宽的假缺口。562k 块/轮 → 56 万次假事件，
+        // ~24.6 万次逃过 stale 过滤 → 245,929 次区间插入、553 万条补包、
+        // rx-retwk 92% CPU 的全部来源（v3 注释"仅真实丢包时发生"判断有误）。
+        // 原理：正常间距 ≤ (NUM_UDP_SOCKS-1)*DATA_K——部分块只会让间距
+        // 更窄（lastEnd 取实际 maxSeq+1，间距随之收缩），绝不会更宽。
+        // 间距超过它 ⇔ 本流确有整块丢失。事件区间仍报 [lastEnd, bmin)：
+        // 真实丢包时多请求的 ≤96 条由 receivedMask 去重，正确性无损。
+        // ============================================================
+        const uint64_t NORMAL_SPACING =
+            static_cast<uint64_t>(NUM_UDP_SOCKS - 1) * FECConfig::DATA_K;
         for (int i = 0; i < packetCount; ++i) {
             const PacketHeader* h = batch.getHeader(i);
             if (h->version != FECConfig::PROTOCOL_VERSION) continue;
@@ -213,10 +235,18 @@ private:
             const uint64_t bmin = h->minSeq;
             const uint64_t bend = h->maxSeq + 1;   // 部分块也正确
             if (bend <= lastEnd) continue;         // 同块重复包/迟到旧块
-            if (lastEnd != 0 && bmin > lastEnd) {
-                // [INV-E1] bmin 的到包证明 [lastEnd, bmin) 全部已发送
+            if (lastEnd != 0 && bmin > lastEnd + NORMAL_SPACING) {
+                // [AUD-2] gap 事件形态审计（守卫过滤后的真实事件，无宏常开）
+                const uint64_t w = bmin - lastEnd;
+                aud_gap_evt_.fetch_add(1, std::memory_order_relaxed);
+                aud_gap_evt_msgs_.fetch_add(w, std::memory_order_relaxed);
+                if (bmin % 32 == 0) aud_gap_tail_.fetch_add(1, std::memory_order_relaxed);
+                if (w <= 4)        aud_gap_w1_.fetch_add(1, std::memory_order_relaxed);
+                else if (w <= 32)  aud_gap_w32_.fetch_add(1, std::memory_order_relaxed);
+                else if (w <= 128) aud_gap_w128_.fetch_add(1, std::memory_order_relaxed);
+                else               aud_gap_wbig_.fetch_add(1, std::memory_order_relaxed);
                 GapEvent ev{lastEnd, bmin};
-                if (!gap_event_queue_.push(ev))    // try 语义，满即返回 false
+                if (!gap_event_queue_.push(ev))
                     gap_evt_dropped_.fetch_add(1, std::memory_order_relaxed);
             }
             // lastEnd==0 时（首包/中途入流）直接对齐，不回溯历史：
@@ -385,4 +415,23 @@ private:
     std::atomic<bool> retransmit_sender_running_{false};
     // [F6-10] hole 计数（可选，仅用于诊断）
     std::atomic<uint64_t> retrans_holes_{0};
+
+    // ============================================================
+    // [AUD-1] 补包请求源审计
+    // 原委：本轮 245,929 次区间插入 vs 真实缺口 394 条（1.4 万倍放大），
+    // 必须先按来源分解才能定位。三个真实插入点：gapPump（gap 检测）、
+    // collectRetransmitRequests（committer F5-3）、requeue（ABORT/连接失败/
+    // 响应截断回队）。
+    // ============================================================
+    // [AUD-5] 头请求时效链：retsnd 线程私有
+    struct { uint64_t begin = 0; uint64_t send_us = 0; bool active = false; } aud_head_;
+
+    std::atomic<uint64_t> aud_src_cnt_[3]{{0},{0},{0}};
+    std::atomic<uint64_t> aud_src_msgs_[3]{{0},{0},{0}};
+    std::atomic<uint64_t> aud_req_out_{0};        // 实发 TCP REQ 数
+    // [AUD-2] gap 事件形态
+    std::atomic<uint64_t> aud_gap_evt_{0}, aud_gap_evt_msgs_{0}, aud_gap_tail_{0};
+    std::atomic<uint64_t> aud_gap_w1_{0}, aud_gap_w32_{0}, aud_gap_w128_{0}, aud_gap_wbig_{0};
+
+    uint64_t aud_last_ms_ = 0;
 };

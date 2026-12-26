@@ -145,4 +145,4 @@ struct TCPHeartbeat {
 };
 #pragma pack(pop)
 
-static_assert(sizeof(TCPHeartbeat)             == 28, "心跳变更需收发两端同步");
+static_assert(sizeof(TCPHeartbeat) == 28, "心跳变更需收发两端同步");

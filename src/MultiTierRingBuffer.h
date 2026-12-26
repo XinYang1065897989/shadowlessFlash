@@ -22,6 +22,48 @@ struct Slot {
 };
 
 // ============================================================
+// [RC-1] 读游标服务类型定义
+//
+// 原委：ring 的"槽位章校验 / 空洞 / 整圈覆盖 / 已放弃区间"决策，
+// 此前在 DataFetcher::run（[F3-2]）与 AdaptiveSubscriber::consumeOne
+// （[F3-1] + [FIX-DELIVER]）各手抄一份，且已经漂移——DataFetcher
+// 的注释仍在讲"publishChain 不回填 ring"的上一代故事，而
+// broker.cxx enqueue_hole 早已回填（[DC-3b] 下游快路径不变式
+// 恰恰依赖回填）。一份语义、两处实现，注释漂移不是风险是既成事实。
+//
+// 原理：决策收编进 ring 本尊，调用方只处理副作用（计数/镜像/日志/
+// 重采样水位）。语义差异用 mode 显式选择，不搞布尔组合：
+//   FORWARD_HOLES（DataFetcher 用）：len==0 的回填空洞也算 DATA——
+//     空洞必须以 len=0 片继续向 NetSender 传播，接收端 FEC 攒块与
+//     块计数依赖它（[P2] 空洞语义端到端贯通）。
+//   SKIP_HOLES（AdaptiveSubscriber 用）：len==0 不算数据；且启用
+//     "已放弃区间"判断——提交水位（committedWatermark，由
+//     commitBatch 唯一驱动）越过 cursor ⇒ 上游已明确放弃这段数据
+//     （SKIP-WAL/markEmpty、死块占位 F7-1、orphan 兜底提交的槽位
+//     形态都是 slot.seq==cursor 且 len==0，只有水位能区分"已放弃"
+//     还是"还没写"）。消费者同步越过，绝不原地等待——[FIX-DELIVER]
+//     P0 那次 delivered 冻结在 200 万条的事故不会重演。
+// ============================================================
+enum class RingReadMode : uint8_t {
+    FORWARD_HOLES,   // 空洞作为数据交付（发送端：向下游传播 len=0 片）
+    SKIP_HOLES       // 空洞跳过 + 已放弃区间判断（接收端消费者）
+};
+
+enum class RingReadStatus : uint8_t {
+    DATA,            // view 有效，cursor 已 +1
+    JUMP_WRAPPED,    // 整圈覆盖：跳到新一圈起点，调用方必须重采样水位
+    JUMP_ABANDONED,  // 已放弃区间：跳到提交水位（仅 SKIP_HOLES 可达）
+    SKIP             // 空洞：丢 1 条，cursor 已 +1
+};
+
+struct RingSlotView {
+    uint64_t    seq;        // 本条 seq（即推进前的 cursor）
+    const uint8_t* payload; // 指向 ring 槽位内部——零拷贝视图
+    uint32_t    len;
+    uint8_t     fragState;
+};
+
+// ============================================================
 // MultiTierRingBuffer —— 多级环形缓冲区 (变速箱模型) 
 //   职责：只负责物理存储和写入，不感知任何外部组件
 //
@@ -38,6 +80,10 @@ private:
     // 3.一条隐藏不变式：alloc_seq_ ≥ write_seq_ 恒成立——幕布只能推到“已发票且已落座”的位置。下一节背压公式里的无符号减法安全，全靠它。
     alignas(64) std::atomic<uint64_t> write_seq_;   // 提交水位 (消费者可见)
     alignas(64) std::atomic<uint64_t> alloc_seq_;   // 分配指针 (消费者不可见)
+    // private 区，alloc_seq_ 之后：
+    // [BP-3] alignas(64) 防伪共享（每秒百万次级热点，与
+    // write_seq_/alloc_seq_ 各占一线，理由同 [P1-2a]）
+    alignas(64) std::atomic<uint64_t> read_progress_{0};
 
 public:
     // ---------- 构造 / 析构 ----------
@@ -287,4 +333,92 @@ public:
     // 当前提交水位 (committer 已推 next_expected_seq_ 之后的位置) 。
     // [FIX-DELIVER] 供订阅者越过已提交空洞用。
     inline uint64_t committedWatermark() const { return write_seq_.load(std::memory_order_acquire); }
+
+    // ============================================================
+    // [RC-1] 读游标服务——单步决策（hot path，header 内联）
+    //
+    // 契约（调用方必读）：
+    //  * 入参 cursor 是"下一条该读的 seq"；返回时已被服务推进：
+    //    DATA/SKIP 为 +1，JUMP_* 为跳跃目标。调用方不得再自行 +1。
+    //  * DATA 时 view 有效，view.seq 即消费的 seq。view.payload 指向
+    //    ring 槽位内部：零拷贝视图，调用方必须"读完即用"——槽位
+    //    稳定性由 CONSUME_LAG_LIMIT 背压保证（与手抄版完全一致，
+    //    未引入新约束；发送端另有 I-WAL 余量，见 broker.h [DC-2]）。
+    //  * lost：本次决策对应的丢失条数（DATA=0，SKIP=1，JUMP=跨度），
+    //    调用方自行入账。
+    //  * JUMP 后调用方必须重新采样 writeSeq——旧水位已过期。这是
+    //    原 [F3-2] 就有的纪律，原样保留。
+    //
+    // [B-9] 结构化保留：slot.seq 只读一次（slot_seq），全函数用同一
+    // 瞬间快照决策——手抄版"if 读一次、slotSeq 再读一次，两次之间
+    // 写者若把槽改成 seq+MAX_CAP，会走整圈覆盖跳 1M 而不是 1 条"
+    // 的竞态，在这里从"纪律"变成"结构"。
+    // ============================================================
+    inline RingReadStatus readStep(uint64_t& cursor, 
+                                   RingReadMode mode,
+                                   RingSlotView& view, 
+                                   uint64_t& lost) const {
+        const uint64_t rseq = cursor;
+        const Slot& slot = slotAt(rseq);
+        // [B-9] 槽位章只读一次
+        const uint64_t slot_seq = slot.seq;
+
+        // ---- 快路径：章对得上 ----
+        if (slot_seq == rseq) {
+            if (mode == RingReadMode::FORWARD_HOLES || slot.len > 0) {
+                view.seq = rseq;
+                view.payload = slot.payload;
+                view.len = slot.len;
+                view.fragState = slot.fragState;
+                lost = 0;
+                cursor = rseq + 1;
+                return RingReadStatus::DATA;
+            }
+            // SKIP_HOLES 且 len==0：已回填的空洞。区分"上游已放弃"
+            // 还是"还没写"只能靠提交水位——这是本服务存在的核心理由
+            // 之一：槽位形态相同，判断依据必须在 ring 这一侧。
+            const uint64_t wm = committedWatermark();
+            if (wm > rseq) {
+                lost = wm - rseq;
+                cursor = wm;
+                return RingReadStatus::JUMP_ABANDONED;
+            }
+            lost = 1;
+            cursor = rseq + 1;
+            return RingReadStatus::SKIP;
+        }
+
+        // ---- 慢路径：章对不上（从未写过 / 整圈覆盖 / 上一圈残骸） ----
+        if (mode == RingReadMode::SKIP_HOLES) {
+            // [FIX-DELIVER] 已放弃区间（与快路径 len==0 分支同源同序：
+            // 水位判断先于覆盖判断，与旧 consumeOne 的分支次序一致）
+            const uint64_t wm = committedWatermark();
+            if (wm > rseq) {
+                lost = wm - rseq;
+                cursor = wm;
+                return RingReadStatus::JUMP_ABANDONED;
+            }
+        }
+        const uint64_t cap = static_cast<uint64_t>(MAX_CAP);
+        if (slot_seq > rseq && (slot_seq - rseq) <= cap) {
+            // 整圈覆盖：槽位下标 = seq & (MAX_CAP-1)，章差必为 MAX_CAP
+            // 的整数倍——差 ≤ cap 即新一圈的起点
+            lost = slot_seq - rseq;
+            cursor = slot_seq;
+            return RingReadStatus::JUMP_WRAPPED;
+        }
+        // 从未写过的空洞：只丢这一条，后续 seq 仍然有效
+        lost = 1;
+        cursor = rseq + 1;
+        return RingReadStatus::SKIP;
+    }
+    // public 消费者接口区：
+    // [BP-3] 读水位上报（写侧唯一：DataFetcher::run）
+    inline void reportRead(uint64_t seq) {
+        read_progress_.store(seq, std::memory_order_release);
+    }
+    // [BP-3] 读水位查询（读侧：Broker::publish 背压判定）
+    inline uint64_t readProgress() const {
+        return read_progress_.load(std::memory_order_acquire);
+    }
 };

@@ -222,6 +222,7 @@ private:
         ::fclose(f);
         return val;
     }
+
     void run() {
         set_thread_name_self("cpu-mon");
         const long hz = ::sysconf(_SC_CLK_TCK);

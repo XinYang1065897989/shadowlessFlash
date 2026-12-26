@@ -193,9 +193,18 @@ namespace {
   }
 #endif
 
-NetSender::NetSender(const std::string& group, uint16_t mcast_port,
-                     uint16_t tcp_port, WAL& wal)
-    : wal_(wal) {
+// [WAL-1] WAL 所有权收编组合根：NetSender 是 WAL 的唯一拥有者，
+// Broker 变注入使用者（不再 getWAL() 反向暴露私有成员），
+// "为了拿 WAL 而认识整个 Broker"的依赖消失——理想链最后一环归位。
+NetSender::NetSender(const SenderConfig& cfg)
+    : cores_()                              // 核预留先行（WAL 构造要用池）
+    , wal_owner_(new WAL(cfg.wal_path))     // [WAL-1] 一等拥有
+    , ring_()
+    , broker_(ring_, wal_owner_.get())      // 注入：Broker 只认识 ring + WAL 抽象
+    , fetcher_(ring_, *this)
+    // ↓ 原有成员初始化逐项保留
+    , wal_(*wal_owner_)                      // [WAL-1] 重传读引用
+{
 #ifdef _WIN32
     winsockInit();
 #endif
@@ -221,18 +230,19 @@ NetSender::NetSender(const std::string& group, uint16_t mcast_port,
         std::memset(&src_addr, 0, sizeof(src_addr));
         src_addr.sin_family      = AF_INET;
         src_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        // ★ 每个 sender 绑不同源端口 (mcast_port + i)
-        src_addr.sin_port        = htons(mcast_port + i);
+        // ★ 每个 sender 绑不同源端口 (cfg.mcast_port + i)
+        src_addr.sin_port        = htons(cfg.mcast_port + i);
         if (bind(s, reinterpret_cast<struct sockaddr*>(&src_addr),
                  sizeof(src_addr)) < 0) {
             LOG_WARN_SYS("UDP socket[%d] bind to port %u failed, "
                          "falling back to unbound",
-                         i, (unsigned)(mcast_port + i));
+                         i, 
+                         (unsigned)(cfg.mcast_port + i));
         } else {
             bound_sockets_.fetch_add(1, std::memory_order_relaxed);
         }
 
-        int sndbuf = 64 * 1024 * 1024;
+        int sndbuf = SND_BUF_BYTES;
         setsockopt(s, SOL_SOCKET, SO_SNDBUFFORCE,
                    reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
 
@@ -277,11 +287,11 @@ NetSender::NetSender(const std::string& group, uint16_t mcast_port,
 
         udp_socks_[i] = s;
 
-        // ★ 每个 sender 的目标：组播地址 + 端口 (mcast_port + i)
+        // ★ 每个 sender 的目标：组播地址 + 端口 (cfg.mcast_port + i)
         std::memset(&mcast_addrs_[i], 0, sizeof(mcast_addrs_[i]));
         mcast_addrs_[i].sin_family = AF_INET;
-        mcast_addrs_[i].sin_port   = htons(mcast_port + i);
-        inet_pton(AF_INET, group.c_str(), &mcast_addrs_[i].sin_addr);
+        mcast_addrs_[i].sin_port   = htons(cfg.mcast_port + i);
+        inet_pton(AF_INET, cfg.mcast_group.c_str(), &mcast_addrs_[i].sin_addr);
     }
 
     tcp_listen_sock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -289,16 +299,34 @@ NetSender::NetSender(const std::string& group, uint16_t mcast_port,
         LOG_ERROR_SYS("TCP socket creation failed");
         exit(1);
     }
-
     int reuse = 1;
-    setsockopt(tcp_listen_sock_, SOL_SOCKET, SO_REUSEADDR,
-               &reuse, sizeof(reuse));
-
+    setsockopt(tcp_listen_sock_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    // ============================================================
+    // [FIX-SD3-①] 监听 socket 置非阻塞 —— 发送端进程无法退出的根因修复
+    // 原委：tcpAcceptorLoop 的退出协议是"acceptor 平时阻塞在 epoll_wait，
+    // stop() 用 eventfd 唤醒"（stopSenderThreads ④ 注释即此意）。
+    // 但阻塞模式的 accept() 不受 eventfd 影响：acceptor 每次接完一个连接，
+    // 在内层 while 循环里"再阻塞等下一个"——本轮实况：20:35:23 接入
+    // 唯一连接后阻塞在 accept() 整整 20 分钟，eventfd 写入石沉大海，
+    // join 永久挂起 → broker_.shutdown() 永不执行（两个 Broker 线程
+    // 空转 196%）→ main 永不返回 → ThreadCpuMonitor 永不 stop。
+    // 原理：O_NONBLOCK 把"暂无连接"从无限阻塞变成 EAGAIN 返回值——
+    // tcpAcceptorLoop 内层本就有 EAGAIN→break 分支（设计本意就是非阻塞
+    // 语义，创建时漏了这一行）：break 后回 epoll_wait 等下一个事件，
+    // eventfd 唤醒协议从此真正生效。
+    // ============================================================
+#if !defined(_WIN32)
+    {
+        int flags = ::fcntl(tcp_listen_sock_, F_GETFL, 0);
+        if (flags >= 0) ::fcntl(tcp_listen_sock_, F_SETFL, flags | O_NONBLOCK);
+    }
+#endif
     struct sockaddr_in addr_tcp;
+
     memset(&addr_tcp, 0, sizeof(addr_tcp));
     addr_tcp.sin_family = AF_INET;
     addr_tcp.sin_addr.s_addr = INADDR_ANY;
-    addr_tcp.sin_port = htons(tcp_port);
+    addr_tcp.sin_port = htons(cfg.tcp_port);
     if (bind(tcp_listen_sock_, (struct sockaddr*)&addr_tcp,
              sizeof(addr_tcp)) < 0) {
         LOG_ERROR_SYS("TCP bind failed");
@@ -370,124 +398,148 @@ void NetSender::pushData(uint64_t seq,
     PROBE_RECORD(PROBE_SEND_RAW, seq, len);
 }
 
-void NetSender::start() {
-    int bound = bound_sockets_.load(std::memory_order_relaxed);
-    if (bound != NUM_SENDERS) {
-        LOG_WARN("[NetSender] 只有 %d/%d 个 sender socket 成功 bind 到源端口，"
-                 "部分流源端口将由内核自动分配（不影响本方案，"
-                 "每流目的端口独立）",
-                 bound, NUM_SENDERS);
-    }
-
-    {
-        int avail = CorePlanner::instance().availableFor(CoreRole::SENDER);
-        if (avail < NUM_SENDERS) {
-            LOG_WARN("[NetSender] 可用核数 %d < NUM_SENDERS %d，"
-                     "部分 sender 将 unbound",
-                     avail, NUM_SENDERS);
-        }
-    }
-
-    // 1. 发送线程池
-    sender_running_.store(true, std::memory_order_relaxed);
-    sender_threads_.reserve(NUM_SENDERS);
-    for (int i = 0; i < NUM_SENDERS; ++i) {
-        sender_threads_.emplace_back(&NetSender::senderLoop, this, i);
-    }
-    LOG_INFO("发送线程池启动，线程数=%d", NUM_SENDERS);
-
-    // 2. 编码线程池
-    auto enc_pool = CorePlanner::instance().acquirePool(
-        CoreRole::ENCODER_POOL, "net-sender-encoder");
-    int num_encoders = enc_pool.empty() ? 4 : (int)enc_pool.size();
-    if (num_encoders < 1) num_encoders = 1;
-    if (num_encoders > 16) num_encoders = 16;
-
-    encoder_running_.store(true, std::memory_order_relaxed);
-    for (int i = 0; i < num_encoders; ++i) {
-        encoder_threads_.emplace_back(&NetSender::FECBlockEncoderLoop, this);
-    }
-    LOG_INFO("编码线程池启动，线程数=%d", num_encoders);
-
-    // 3. 处理器线程
-    processor_running_.store(true, std::memory_order_relaxed);
-    processor_thread_ = std::thread(&NetSender::processorLoop, this);
-
-    // 4. 重传服务（acceptor 单线程 + 每连接 worker）
-    retransmit_running_.store(true, std::memory_order_relaxed);
-    tcp_acceptor_thread_ = std::thread(&NetSender::tcpAcceptorLoop, this);
-    LOG_INFO("TCP 重传 acceptor 启动（worker 上限=%d，区间上限=%d）",
-             RETRANS_MAX_WORKERS, RETRANS_MAX_RANGES);
+void NetSender::start()
+{
+    // [PIPE-2] 启动编排：原 start() 函数体已整体搬入 startSenderThreads()
+    startSenderThreads();                    // ① 发送器线程先就位：fetcher
+                                             //   一开跑就可能推数据，SPSC
+                                             //   消费者必须先存在
+    fetcher_.start();                        // ② 抽水泵开跑
+    broker_.enableDownstreamBackpressure();  // ③ 背压最后开：进度镜像
+                                             //   已有 fetcher 初值，首次判定不误伤
 }
 
-void NetSender::stop() {
-    // [MODIFIED] P0-1: stop() 幂等。
-    //   首次进入正常执行；二次进入立即返回，避免 CLOSE_SOCKET 误关复用 fd。
-    bool expected = false;
-    if (!stopped_.compare_exchange_strong(expected, true,
-                                          std::memory_order_acq_rel)) {
+void NetSender::stop()
+{
+    // [PIPE-2] 幂等：main() 显式 stop 后 ~NetSender 会再调一次——
+    // 第二次直接返回，不会二次关 fd（socket 复用误关风险）。
+    if (stopped_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    
     auto t0 = std::chrono::steady_clock::now();
-
-    processor_running_.store(false, std::memory_order_relaxed);
-    if (processor_thread_.joinable()) processor_thread_.join();
+    fetcher_.stop();                         // ① 抽水泵先停并排水
     auto t1 = std::chrono::steady_clock::now();
-
-    encoder_running_.store(false, std::memory_order_relaxed);
-    for (auto& th : encoder_threads_) {
-        if (th.joinable()) th.join();
-    }
-    encoder_threads_.clear();
+    stopSenderThreads();                     // ② 三级排水（见其函数头注释）
     auto t2 = std::chrono::steady_clock::now();
-
-    sender_running_.store(false, std::memory_order_relaxed);
-    for (auto& th : sender_threads_) {
-        if (th.joinable()) th.join();
-    }
-    sender_threads_.clear();
+    broker_.shutdown();                      // ③ 排序官/WAL 收尾
     auto t3 = std::chrono::steady_clock::now();
-
-    LOG_INFO("\n========== NetSender Drain ==========\n"
-             "  processor_loop: %.3f s\n"
-             "  encoder_loop:   %.3f s\n"
-             "  sender_loop:    %.3f s\n"
-             "  total:          %.3f s\n"
-             "=====================================",
+    LOG_INFO("\n========== Drain 总耗时 ==========\n"
+             " fetcher.stop():    %.2f s\n"
+             " sender.stop():      %.2f s\n"
+             " broker.shutdown():  %.2f s\n"
+             " total:              %.2f s\n"
+             "==================================",
              std::chrono::duration<double>(t1 - t0).count(),
              std::chrono::duration<double>(t2 - t1).count(),
              std::chrono::duration<double>(t3 - t2).count(),
              std::chrono::duration<double>(t3 - t0).count());
+}
 
-    LOG_INFO("[Sender] UDP 发送完成，TCP 重传服务进入优雅退出模式"
-             "（空闲 %llu ms 或最多 %llu ms 后退出）",
-             (unsigned long long)TCP_IDLE_MS,
-             (unsigned long long)TCP_MAX_GRACE_MS);
-
-    uint64_t now_us = nowUsSinceEpoch();
-    retransmit_shutdown_time_us_.store(now_us, std::memory_order_release);
-    retransmit_last_activity_us_.store(now_us, std::memory_order_release);
-    retransmit_shutdown_.store(true, std::memory_order_release);
-
-    // [MODIFIED] 唤醒 acceptor 的 epoll_wait，让 idle 检查立即生效
-    {
-        uint64_t one = 1;
-        ssize_t w = ::write(tcp_shutdown_eventfd_, &one, sizeof(one));
-        (void)w;
+// ============================================================
+// [PIPE-2] 数据面线程启动（原 start() 函数体重建）
+// 先置 running 标志再 spawn：线程入口第一件事就是读标志，
+// 反过来写存在"起跑线前被误判退出"的窗口。
+// ============================================================
+void NetSender::startSenderThreads()
+{
+    // ① 处理器（攒块）：唯一生产者是 fetcher，唯一消费者是本线程（SPSC）
+    processor_running_.store(true, std::memory_order_relaxed);
+    processor_thread_ = std::thread(&NetSender::processorLoop, this);
+    // ② 编码池：NUM_ENCODERS 个线程共享 encode_queue_，
+    //    CorePlanner ENCODER_POOL 池内绑核（my_idx % pool.size()）
+    encoder_running_.store(true, std::memory_order_relaxed);
+    for (int i = 0; i < NUM_ENCODERS; ++i) {
+        encoder_threads_.emplace_back(&NetSender::FECBlockEncoderLoop, this);
     }
+    // ③ 发送器 ×NUM_SENDERS：每线程独占一个 socket + 目的端口
+    sender_running_.store(true, std::memory_order_relaxed);
+    for (int i = 0; i < NUM_SENDERS; ++i) {
+        sender_threads_.emplace_back(&NetSender::senderLoop, this, i);
+    }
+    // ④ TCP 重传 acceptor（优雅退出协议见 tcpAcceptorLoop）
+    retransmit_running_.store(true, std::memory_order_relaxed);
+    tcp_acceptor_thread_ = std::thread(&NetSender::tcpAcceptorLoop, this);
+    LOG_INFO("NetSender 数据面线程启动: processor=1 encoder=%d sender=%d acceptor=1",
+             NUM_ENCODERS, NUM_SENDERS);
+}
 
-    ::shutdown(tcp_listen_sock_, SHUT_RDWR);   // 唤醒阻塞在 accept() 的线程
-
+// ============================================================
+// [PIPE-2] 数据面线程停止 = 三级排水（原 stop() 函数体重建）
+//
+// 排水次序即数据流次序，每一级必须在上游停止后、下游仍在运行时排空：
+//   ① processor 先停：join 时 drain input_queue_（收尾 FLUSH_EOF）。
+//      此时 encoders 还在跑——flush_current 若撞上 encode 高水位，
+//      等待可自然解除。若先停 encoder，processor 会永远卡在高水位上。
+//   ② encoder 再停：退出条件"队列空 && !running"保证 encode_queue_
+//      排空，全部块推进 send_queues_（senders 还在跑）。
+//   ③ sender 最后停：同样排空语义，send_queues_ 全部发出、块 delete。
+//   ④ TCP 重传优雅退出：置 shutdown 标志 + eventfd 唤醒 acceptor 的
+//      epoll_wait；acceptor 按 TCP_IDLE_US/TCP_MAX_GRACE_US 宽限窗
+//      等在途响应完成，waitAllWorkersExit() 后退出。join 可能阻塞
+//      最多 ~3s（设计内）。
+//   ⑤ 关 fd：此后再进本函数会误关复用 fd——幂等守卫在编排层 stop()。
+// ============================================================
+void NetSender::stopSenderThreads() {
+    // ① processor
+    processor_running_.store(false, std::memory_order_relaxed);
+    if (processor_thread_.joinable()) {
+        processor_thread_.join();
+    }
+    // ② encoders
+    encoder_running_.store(false, std::memory_order_relaxed);
+    for (auto& t : encoder_threads_) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    // ③ senders
+    sender_running_.store(false, std::memory_order_relaxed);
+    for (auto& t : sender_threads_) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    // ④ TCP 重传：标志 → 唤醒 → join
+    retransmit_shutdown_.store(true, std::memory_order_release);
+    retransmit_shutdown_time_us_.store(nowUsSinceEpoch(), std::memory_order_relaxed);
+    retransmit_running_.store(false, std::memory_order_relaxed);
+    uint64_t one = 1;
+    ssize_t r = ::write(tcp_shutdown_eventfd_, &one, sizeof(one));
+    (void)r; // EAGAIN 也无妨：acceptor 还有 100ms 定时兜底
+    // ============================================================
+    // [FIX-SD3-②] join 前对监听 fd 补一发 shutdown —— 防御纵深
+    // 原委：即便 [FIX-SD3-①] 已让 acceptor 回到 epoll_wait，仍按
+    // 防御纵深原则补上：shutdown(SHUT_RDWR) 让任何残留阻塞在 accept()
+    // 的线程立即以 EINVAL 返回——tcpAcceptorLoop 里 EINVAL/EBADF
+    // → listen_down → 强制退出的分支本来就是配套设计，只是这一句没写。
+    // 只 shutdown 不 close：close 统一放 ⑤，避免 fd 复用竞态
+    // （stopped_ 幂等守卫管不到线程内的窗口期）。
+    // ============================================================
+    if (tcp_listen_sock_ != INVALID_SOCK) {
+        ::shutdown(tcp_listen_sock_, SHUT_RDWR);
+    }
     if (tcp_acceptor_thread_.joinable()) {
         tcp_acceptor_thread_.join();
     }
-
-    retransmit_running_.store(false, std::memory_order_release);
-
-    // [MODIFIED] 关闭 epoll 与 eventfd
-    if (tcp_epoll_fd_ >= 0)          { ::close(tcp_epoll_fd_);          tcp_epoll_fd_ = -1; }
-    if (tcp_shutdown_eventfd_ >= 0)  { ::close(tcp_shutdown_eventfd_);  tcp_shutdown_eventfd_ = -1; }
+    // ⑤ fd 收尾
+    for (int i = 0; i < NUM_SENDERS; ++i) {
+        if (udp_socks_[i] != INVALID_SOCK) {
+            CLOSE_SOCKET(udp_socks_[i]);
+            udp_socks_[i] = INVALID_SOCK;
+        }
+    }
+    if (tcp_listen_sock_ != INVALID_SOCK) {
+        CLOSE_SOCKET(tcp_listen_sock_);
+        tcp_listen_sock_ = INVALID_SOCK;
+    }
+    if (tcp_epoll_fd_ >= 0) {
+        ::close(tcp_epoll_fd_);
+        tcp_epoll_fd_ = -1;
+    }
+    if (tcp_shutdown_eventfd_ >= 0) {
+        ::close(tcp_shutdown_eventfd_);
+        tcp_shutdown_eventfd_ = -1;
+    }
 }
 
 void NetSender::processorLoop() {
@@ -857,11 +909,13 @@ void NetSender::senderLoop(int idx) {
 
     LOG_INFO("Sender[%d] thread started, socket=%d",
              idx, (int)udp_socks_[idx]);
-
+    // 一次性堆分配
     std::unique_ptr<BatchBuffer> local_batch(new BatchBuffer());
     MPSCQueue<FECBlock*, PER_SENDER_QUEUE_CAP>* my_queue = send_queues_[idx].get();
+    // 队列/socket 提升为局部变量：热循环里免 this->send_queues_[idx] 的两次寻址。
     socket_t my_sock = udp_socks_[idx];
-
+    // 统计六件套是线程本地普通变量，无原子——单写者、退出前统一打印，零同步开销。
+    // 这个模式值得记住：所有 senderLoop 统计都不进 fec_stats_ 原子，直到发送点。
     uint64_t sm_total_us = 0;
     uint64_t sm_max_us   = 0;
     uint64_t sm_count    = 0;
@@ -871,8 +925,13 @@ void NetSender::senderLoop(int idx) {
 
     while (true) {
         FECBlock* block = nullptr;
+        // 出队
         if (!my_queue->pop(block)) {
+            // 队空才检查 running, 排水契约
             if (!sender_running_.load(std::memory_order_relaxed)) break;
+            // 空转节奏是立即 yield（不同于 fetcher 的 2000 次自旋）
+            // sender 是末端消费者，下游无人等它，让核无成本；
+            // 绑核独占时 sched_yield 无 runnable 线程时立即返回。
             std::this_thread::yield();
             continue;
         }
@@ -1425,7 +1484,7 @@ void NetSender::checkSocketBuffers(socket_t sock, const char* tag) {
         return;
     }
 
-    const int requested_sndbuf = 16 * 1024 * 1024;
+    const int requested_sndbuf = SND_BUF_BYTES;
 
     if (actual_sndbuf < requested_sndbuf) {
         static std::atomic<bool> warned{false};

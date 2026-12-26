@@ -590,22 +590,22 @@ struct BlockBatchGroup {
     uint64_t blockId;
     uint8_t  profileId;
     int      packetCount;
-    uint8_t  packetIndices[64];
-    uint16_t packetIndexes[64];
-    bool     isRedundant[64];
-    bool     isFiller[64];
-    uint32_t lens[64];
-    uint64_t seqs[64];
-    uint8_t  fragStates[64];
+    uint8_t  packetIndices[FECConfig::UDP_RECV_BATCH_SIZE];
+    uint16_t packetIndexes[FECConfig::UDP_RECV_BATCH_SIZE];
+    bool     isRedundant[FECConfig::UDP_RECV_BATCH_SIZE];
+    bool     isFiller[FECConfig::UDP_RECV_BATCH_SIZE];
+    uint32_t lens[FECConfig::UDP_RECV_BATCH_SIZE];
+    uint64_t seqs[FECConfig::UDP_RECV_BATCH_SIZE];
+    uint8_t  fragStates[FECConfig::UDP_RECV_BATCH_SIZE];
 };
 
-// [防御] 数组上限 64 必须 >= UDP_RECV_BATCH_SIZE
-//   原委：onBatchReceived 里 group.packetIndices[idx] 无越界检查，
-//   依赖"batch 内同块包数 <= 64"。当前 UDP_RECV_BATCH_SIZE=64 刚好够，
-//   但改为 128 会写越界栈。此断言把隐式契约变成编译期约束。
-static_assert(64 >= FECConfig::UDP_RECV_BATCH_SIZE,
-              "BlockBatchGroup 数组上限 64 必须 >= UDP_RECV_BATCH_SIZE；"
-              "调整 UDP_RECV_BATCH_SIZE 时同步扩大数组");
+// // [防御] 数组上限 64 必须 >= UDP_RECV_BATCH_SIZE
+// //   原委：onBatchReceived 里 group.packetIndices[idx] 无越界检查，
+// //   依赖"batch 内同块包数 <= 64"。当前 UDP_RECV_BATCH_SIZE=64 刚好够，
+// //   但改为 128 会写越界栈。此断言把隐式契约变成编译期约束。
+// static_assert(64 >= FECConfig::UDP_RECV_BATCH_SIZE,
+//               "BlockBatchGroup 数组上限 64 必须 >= UDP_RECV_BATCH_SIZE；"
+//               "调整 UDP_RECV_BATCH_SIZE 时同步扩大数组");
 
 // ============================================================
 // 8. CommitInstruction —— Committer → PhysicalExecutor

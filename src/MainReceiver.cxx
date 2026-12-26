@@ -31,6 +31,17 @@ static const char* MCAST_GROUP   = "239.1.1.1";
 static const char* UNICAST_TARGET = "127.0.0.1";
 static const uint16_t MCAST_PORT = 5000;
 static const uint16_t SENDER_TCP = 6000;
+
+// ============================================================
+// [D1-5] 接收端物理核域（编译期常量，理由同 MainSender 的 [D1-5]）
+// 划法：接收域 "7-15,23-31" = 18 逻辑槽：
+//   tcp1(预算保留) + recv4 + disp/agent2 + decode池2
+//   + proc×4 + commit1 + phys1 + retwk1 + retsnd1 = 16 ≤ 18
+// 与发送域 "1-6,16-22" 无交集且无 SMT 兄弟关系（i 与 i+16 成对划域，
+// 双进程从结构上不可能共享物理核）。
+// ============================================================
+static const char* RX_CORE_DOMAIN = "7-15,23-31";
+
 static const int RUN_SECONDS = 300;
 static const int STAT_INTERVAL = 5;
 
@@ -41,10 +52,7 @@ static const size_t CONSUMER_COUNT = 1;
 // ================================
 
 MultiTierRingBuffer ring;
-Broker broker("receiver_local_buf.bin", 
-              ring, 
-              /*enable_wal_pipeline=*/
-              false);  // [修改点7]
+Broker broker(ring);   // [WAL-1] 接收端模式 = 无 WAL（类型即模式）
 std::unique_ptr<NetReceiver> net_receiver;
 std::unique_ptr<RootCoordinator> coordinator;
 std::atomic<bool> g_shutdown_requested{false};
@@ -125,21 +133,54 @@ public:
 int main() {
     set_thread_name_self("main-rx");
     installSignalHandler();
-    // ---------- CorePlanner 初始化 ----------
     {
         CorePlanner::Config cfg;
-        cfg.reserved_cores       = {0};
-        // ★ P1-1: 接收端用 16..31，与发送端 domain 完全分离。
-        //   注意：接收端角色数（UDP_RECV + COMMITTER + PHYSICAL_EXECUTOR
-        //   + 8 DECODE + 8 DISPATCHER + CONSUMER + BACKGROUND）约 20+ 个，
-        //   超过 domain 内 16 个逻辑核 → 低优先级角色会 unbound，属正常。
-        cfg.domain_cores         = {16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31};  // 16 核
-        cfg.encoder_pool_size    = 0;
-        cfg.decode_pool_size     = 2;      // 4→2：FEC 解码是突发型，2 个够
-        cfg.background_pool_size = 1;  // 2→1
-        cfg.exclusive_reserve    = 3;
-        cfg.smt_aware            = false;
+
+        cfg.smt_aware = false;   // [BUGFIX-6] 同 MainSender，与注释对齐
+
+        // [BUGFIX-5] 池尺寸回归修复（对照 300k 日志实值 decode=2/bg=1）
+        // 域内预算核算（18 槽）：
+        //   tcp1(本端不用但预算保留) + recv4 + disp/agent2 + decode池2
+        //   + proc×4 + commit1 + phys1 + retwk1 + retsnd1 = 16 ≤ 18
+        // reserve 3 → 2：18 槽、需求 ~16，留 2 给晚到的池申请即可；
+        // 留 4 会把 decode 池挤小（decode 在 NetReceiver 构造期申请，
+        // 那时 used 已有 7-8，available=18-8-4=6，预算 2 → 仍拿 2，够用，
+        // 但没必要为假想需求留白过多）。
+        cfg.encoder_pool_size    = 0;   // 接收端无编码线程，预算归零
+        cfg.decode_pool_size     = 2;   // 实值恢复（默认 8 会在域内抢 6 核，
+                                        // 挤得 commit/retwk 无核——最危险的一项）
+        cfg.background_pool_size = 1;   // 实值恢复
+        cfg.tcp_retrans_pool_size = 0;  // 接收端 retsnd 走 SENDER 角色独占，本池预算归零
+                                        // 下批 NetReceiver.cxx 到账核对）
+        cfg.exclusive_reserve = 2;
+
+        // ============================================================
+        // [D1-5] 核域装载：编译期常量 + 合法性自检（取代环境变量方案）
+        // 历史教训（原 [BUGFIX-1]）：环境变量版曾把 TX/RX 写反，
+        // 双进程将落进同一个发送域——常量化后此类错误的显形位置
+        // 从运行环境前移到 code review（TX_/RX_ 命名即身份）。
+        // 自检原委与原理：同 MainSender 的 [D1-5]——常量按 16 物理核
+        // 机器硬编码，任一核号越界即整体回退全核 + WARN，不部分采纳。
+        // ============================================================
+        const std::vector<int> rx_dom = CorePlanner::parseCpuList(RX_CORE_DOMAIN);
+        const int hw_logical = static_cast<int>(std::thread::hardware_concurrency());
+        bool dom_valid = !rx_dom.empty();
+        if (hw_logical > 0) {
+            for (int c : rx_dom) {
+                if (c < 0 || c >= hw_logical) { dom_valid = false; break; }
+            }
+        }
+        if (dom_valid) {
+            cfg.domain_cores = rx_dom;
+        } else {
+            LOG_WARN("[D1] 核域常量 \"%s\" 与本机逻辑核数(%d)不匹配，回退全核"
+                     "（两进程将共享核域，性能模型退回 D1 之前——请修改顶部常量）",
+                     RX_CORE_DOMAIN, hw_logical);
+        }
         CorePlanner::instance().init(cfg);
+        LOG_INFO("[D1] 接收端核域: %s (%zu 逻辑核生效)",
+                 RX_CORE_DOMAIN, cfg.domain_cores.size());
+        // [BUGFIX-3] TCP_RETRANS_POOL 预申请已移至 MainSender（发送端角色）
     }
 
     log_init(true, "logs/receiver.log", 5 * 1024 * 1024, 3, true);
@@ -276,18 +317,26 @@ int main() {
                 }
             });
 
-        // 严格可靠模式：关闭停滞跳过
-        net_receiver->fecManager()->setStallSkipEnabled(false);
+        // ============================================================
+        // [D2] 停滞跳过默认开启
+        // 原委：300k 实测铁证——头部一个死块把 committer 卡死 45 秒，
+        // 期间 ring 里 ready=10,952,416 条已解码数据无法交付。
+        // 跳过上报还会推动发送端 WAL min_read → floor 推进，
+        // 让 [COMMITTER-SKIP-WAL] 分段跳正常运转。
+        // 原理：阈值 1000ms 与缺口探测 gapTriggerMs(200ms) 解耦（[F5-1]），
+        // 探测/重传节奏不受影响。需要旧行为做 A/B 时改 false 重编。
+        // ============================================================
+        bool stall_skip = true;
+        net_receiver->fecManager()->setStallSkipEnabled(stall_skip);
         net_receiver->fecManager()->setStallSkipMs(1000);
+        LOG_INFO("[配置] committer 停滞跳过：%s，超时阈值：%lld ms",
+                 stall_skip ? "开启" : "关闭",
+                 (long long)net_receiver->fecManager()->stallSkipMs());
 
 #if !RX_VERIFY_CRC
         net_receiver->fecManager()->setVerifyCrc(false);
         LOG_WARN("[RX-PERF] verify_crc=OFF（可信内网模式；要校验改 RX_VERIFY_CRC=1）");
 #endif
-
-        LOG_INFO("[配置] committer 停滞跳过：%s，超时阈值：%lld ms",
-                 net_receiver->fecManager()->isStallSkipEnabled() ? "开启" : "关闭",
-                 (long long)net_receiver->fecManager()->stallSkipMs());
     }
 
     // ---------- 启动网络接收器 ----------
@@ -513,22 +562,29 @@ int main() {
         // ---------- FEC 重传注入路径观测 ----------
         // injectRetransmittedPacket 的 6 个丢弃出口计数 + orphan 兜底两格。
         // 判读：orph 涨必须被 saved 同步消化（[FIX-ORPHAN] 兜底写 ring），
-        //       稳态 orph 趋零；ready 是兜底上界，committer 依此做无块推进。
-        //       c 涨=块COMPLETE但committer不认；d 涨=receivedMask提前置位；
-        //       s 涨=水位错位；全不动+dead=0=接受但状态机无人收尾。
+        // 稳态 orph 趨零；ready 是兜底上界，committer 依此做无块推进。
+        // c 涨=块COMPLETE但committer不认；d 涨=receivedMask提前置位；
+        // s 涨=水位错位；全不动+dead=0=接受但状态机无人收尾。
         {
             auto* fm = net_receiver->fecManager();
             auto rs = fm->retransStats();
             LOG_INFO(" ── retrans 注入 ── s=%llu d=%llu dead=%llu c=%llu oob=%llu "
                      "orph=%llu saved=%llu ready=%llu",
-                     (unsigned long long)rs.stale,
-                     (unsigned long long)rs.dedup,
-                     (unsigned long long)rs.dead,
-                     (unsigned long long)rs.complete,
-                     (unsigned long long)rs.oob,
-                     (unsigned long long)rs.orphan,
-                     (unsigned long long)rs.orphan_saved,
-                     (unsigned long long)rs.orphan_ready);
+                     (unsigned long long)rs.stale, (unsigned long long)rs.dedup,
+                     (unsigned long long)rs.dead, (unsigned long long)rs.complete,
+                     (unsigned long long)rs.oob, (unsigned long long)rs.orphan,
+                     (unsigned long long)rs.orphan_saved, (unsigned long long)rs.orphan_ready);
+            // ============================================================
+            // [AUD-3] 完成触发来源（5s 快照）
+            // 原委：悬案 1 判决数据——块"凑齐"由谁触发：UDP 批路径
+            // 还是重传注入路径。判读：注入路径长期为 0 而注入量很大
+            // = 注入永远补不完块（完成判断缺失），实锤悬案 1；
+            // 两者都涨且与 blocks_completed 同趋势 = 完成机制健康。
+            // 口径：两计数是"触发次数"不是"块数"（转 DECODING 也算一次），
+            // 与 diagSnapshot 的 blocks_completed 不做绝对对账，看趋势。
+            // ============================================================
+            LOG_INFO(" ── 完成触发 ── UDP批=%u 注入=%u",
+                     fm->audCompleteUdp(), fm->audCompleteInject());
         }
 
         LOG_INFO("  ── 层级分布: L0=%llu L1=%llu L2=%llu L3=%llu",

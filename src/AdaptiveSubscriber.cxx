@@ -181,125 +181,77 @@ void AdaptiveSubscriber::run() {
 static ProbeSampler g_consume_sampler(1000);
 
 // ============================================================
-// 消费单条：正常路径读槽投递；异常路径（空洞/整圈覆盖/已提交空槽）
-// 用"提交水位越过"统一兜底推进，绝不原地等待。
+// 消费单条：正常路径读槽投递；异常路径（空洞/整圈覆盖/已放弃区间）
+// 全部由 ring 读游标服务裁决，本函数只处理副作用。
 // ============================================================
 inline void AdaptiveSubscriber::consumeOne(ConsumerSlot* my_slot, uint64_t& my_rseq) {
-    const Slot& slot = ring_.slotAt(my_rseq);
+    // ================================================================
+    // [RC-3] 读游标服务：[F3-1] 与 [FIX-DELIVER] 的四分支决策
+    // （数据 / 已放弃区间 / 整圈覆盖 / 空洞）收编到 ring 本尊。
+    //
+    // 本端选 SKIP_HOLES：len==0 不算数据；"已放弃区间"由服务内的
+    // 提交水位判断承担——SKIP-WAL、死块占位、orphan 兜底提交的槽位
+    // 形态都是 slot.seq==cursor 且 len==0，只有水位能区分"上游已
+    // 放弃"还是"还没写"。原实现 delivered 冻结在 200 万条的事故
+    // （[FIX-DELIVER]），其判断依据从此长在服务里，不再依赖每个
+    // 消费者自觉记得查水位。
+    //
+    // 服务已推进 my_rseq，调用方不得再自行 +1。
+    // ================================================================
+    RingSlotView view;
+    uint64_t lost = 0;
+    RingReadStatus st = ring_.readStep(
+        my_rseq, RingReadMode::SKIP_HOLES, view, lost);
 
-    // [B-9] 只读一次 slot.seq：原来 if 读一次、后面 slotSeq 再读一次，
-    // 两次之间写者若把槽改成 seq+MAX_CAP，就会走"整圈覆盖"分支跳 1M
-    // 而不是 1 条。8 字节对齐读本身不会撕裂，但两次读不是同一瞬间。
-    const uint64_t slotSeq0 = slot.seq;
-
-    if (slotSeq0 == my_rseq && slot.len > 0) {
+    if (st == RingReadStatus::DATA) {
         // ---------- 正常路径：槽位有真实数据 ----------
         if (g_consume_sampler.should_record()) {
-            PROBE_RECORD(PROBE_CONSUME, my_rseq, consumer_id_);
+            PROBE_RECORD(PROBE_CONSUME, view.seq, consumer_id_);
         }
-
-        // [B-2] 交给拼包器，而不是直接给业务：一条消息可能由多片组成，
-        // 拼包器负责"集齐再交付"。SINGLE 片会原样直通，零额外拷贝。
+        // [B-2] 交给拼包器，而不是直接给业务：一条消息可能由多片
+        // 组成，拼包器负责"集齐再交付"。SINGLE 片会原样直通，零额外
+        // 拷贝。
         //
         // feed() 的返回值恰好就是"这次交付了一条完整消息"：
-        //   SINGLE → true（直通交付）
-        //   LAST   → true（拼完交付）
-        //   FIRST/MIDDLE/UNKNOWN → false
+        // SINGLE → true（直通交付）
+        // LAST → true（拼完交付）
+        // FIRST/MIDDLE/UNKNOWN → false
         // 所以 delivered 用 fetch_add(1)，只在真交付时写一次。
         const bool delivered_one = reassembler_.feed(
-            MessageView{slotSeq0, slot.payload, slot.len, slot.fragState},
-            my_rseq, handler_);
-
+            MessageView{view.seq, view.payload, view.len, view.fragState},
+            view.seq, handler_);
         metrics_.fragments_read.fetch_add(1, std::memory_order_relaxed);
         if (delivered_one) {
             metrics_.messages_delivered.fetch_add(1, std::memory_order_relaxed);
         }
-
-        my_rseq++;
         my_slot->target_seq.store(my_rseq, std::memory_order_release);
         tier_read_seq_.store(my_rseq, std::memory_order_relaxed);
         return;
     }
 
-    // ============================================================
-    // [FIX-DELIVER] P0：越过"已提交但无数据"的区间
-    //
-    // 原委：SKIP-WAL（markEmpty）、死块占位（F7-1）、orphan 兜底
-    // 提交的槽位形态是 len==0 且 slot.seq==my_rseq——已提交、永远
-    // 不会有数据本体。原实现在这种槽位上只计数不前进（F3-1/F3-2
-    // 与 slotSeq0==my_rseq&&len==0 的情形全部落入下面的异常分支后
-    // 按旧逻辑逐条跳或干脆停住），delivered 冻结（实测卡在 200 万），
-    // ring 在消费头前方被反复覆盖（日志实锤：环形覆盖跳跃
-    // 丢 1048576 条 ×2，35s 丢 ~1000 万条已提交数据）。
-    //
-    // 原理：提交水位（write_seq_，由 commitBatch 唯一驱动）越过
-    // my_rseq ⇒ 上游已明确放弃这段数据 ⇒ 消费者必须同步越过：
-    // 计入丢失、推进到提交水位。水位没越过才是真的无数据，
-    // 维持原有 F3-1/F3-2 语义。
-    // ============================================================
-    {
-        const uint64_t wm = ring_.committedWatermark();
-        if (wm > my_rseq) {
-            const uint64_t lost = wm - my_rseq;
-            lost_count_.fetch_add(lost, std::memory_order_relaxed);
-            LOG_WARN(1000,
-                     "[Consumer %u] 越过已提交空洞: %llu -> %llu（丢 %llu 条）",
-                     consumer_id_,
-                     (unsigned long long)my_rseq,
-                     (unsigned long long)wm,
-                     (unsigned long long)lost);
-            my_rseq = wm;
-            my_slot->target_seq.store(my_rseq, std::memory_order_release);
-            tier_read_seq_.store(my_rseq, std::memory_order_relaxed);
-            return;   // 外层 run() 的 while(true) 会立刻按新 rseq 重取
-        }
-        // wm == my_rseq：提交水位未动，说明上游还没放弃这段，
-        // 走下面的原有区分逻辑（F3-1 / F3-2）。
-    }
-
-    // ============================================================
-    // [F3-1] 区分"整圈覆盖"与"空洞"
-    //
-    // 槽位下标 = seq & (MAX_CAP-1)，所以槽内 seq 与 my_rseq 的差必然是
-    // MAX_CAP 的整数倍：
-    // - 差 == MAX_CAP：槽位被新一圈覆盖，内容确定丢失，只能跳到新一圈起点；
-    // - 其它：这一条从未写过，属于空洞，只丢这一条。
-    //
-    // 注意：能走到这里说明提交水位还没越过 my_rseq（上面已兜底），
-    // 所以两种情况都只发生在"数据在途但尚未提交"的窗口内，丢失量
-    // 必然很小——真正的批量丢失已由上面的越过分支统一承担。
-    // ============================================================
-    const uint64_t slotSeq = slotSeq0;   // [B-9] 复用上面那一次读到的值
-    const uint64_t cap = static_cast<uint64_t>(MultiTierRingBuffer::MAX_CAP);
-
-    uint64_t target = 0;
-    bool wrapped = false;
-    if (slotSeq > my_rseq && (slotSeq - my_rseq) <= cap) {
-        target = slotSeq;            // 整圈覆盖：跳到新一圈的第一个可读位置
-        wrapped = true;
-    } else {
-        target = my_rseq + 1;        // 空洞：只丢这一条
-    }
-
-    const uint64_t skipped = target - my_rseq;
-    lost_count_.fetch_add(skipped, std::memory_order_relaxed);
-
-    if (wrapped) {
-        LOG_WARN(1000,
-                 "[Consumer %u] 环形缓冲被覆盖，跳跃 %llu -> %llu（丢 %llu 条）",
+    // ---------- 异常路径：丢失入账 + 按原因分桶打日志 ----------
+    // 分桶保留：两种 JUMP 的诊断含义完全不同——"越过已放弃区间"是
+    // 有损路径的预期行为（SKIP-WAL/死块占位），"环形缓冲被覆盖"是
+    // 背压失效的警报信号。合并日志会丢掉这个区分度。
+    lost_count_.fetch_add(lost, std::memory_order_relaxed);
+    if (st == RingReadStatus::JUMP_ABANDONED) {
+        LOG_WARN(1000, "[Consumer %u] 越过已放弃区间: %llu -> %llu（丢 %llu 条）",
                  consumer_id_,
+                 (unsigned long long)(my_rseq - lost),
                  (unsigned long long)my_rseq,
-                 (unsigned long long)target,
-                 (unsigned long long)skipped);
+                 (unsigned long long)lost);
+    } else if (st == RingReadStatus::JUMP_WRAPPED) {
+        LOG_WARN(1000, "[Consumer %u] 环形缓冲被覆盖，跳跃 %llu -> %llu（丢 %llu 条）",
+                 consumer_id_,
+                 (unsigned long long)(my_rseq - lost),
+                 (unsigned long long)my_rseq,
+                 (unsigned long long)lost);
     } else {
         // 空洞是常态（丢包/死块），限流打点，便于统计有损率
-        LOG_DEBUG(1000,
-                  "[Consumer %u] 空洞 seq=%llu（len 缺失），跳过 1 条",
-                  consumer_id_,
-                  (unsigned long long)my_rseq);
+        LOG_DEBUG(1000, "[Consumer %u] 空洞 seq=%llu（len 缺失），跳过 1 条",
+                  consumer_id_, (unsigned long long)(my_rseq - 1));
     }
-
-    my_rseq = target;
     my_slot->target_seq.store(my_rseq, std::memory_order_release);
     tier_read_seq_.store(my_rseq, std::memory_order_relaxed);
+    // 外层 run() 的 while(true) 会立刻按新 rseq 重取
 }

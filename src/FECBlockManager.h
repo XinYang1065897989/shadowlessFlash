@@ -282,6 +282,10 @@ public:
         return s;
     }
 
+    // [AUD-3] 完成触发来源
+    uint32_t audCompleteUdp() const { return aud_complete_udp_.load(std::memory_order_relaxed); }
+    uint32_t audCompleteInject() const { return aud_complete_inject_.load(std::memory_order_relaxed); }
+
     // committerLoop 无块推进用：orphan 数据覆盖的上界（exclusive）
     inline uint64_t orphanReadyUpTo() const { return orphan_commit_ready_.load(std::memory_order_acquire); }
 
@@ -329,11 +333,40 @@ private:
     //   如果将来新增只读查询方法，请一并声明为非 const。
     struct Shard {
         std::mutex mutex;
-        std::map<uint64_t, FECBlockState> blocks;   // key = minSeq
+        std::map<uint64_t, FECBlockState> blocks; // key = minSeq
+        // ============================================================
+        // [B1-3] 分片活跃块计数（= blocks 条目数，含待清理的 COMPLETE）
+        // 契约：唯一增加点 = getOrCreateBlockUnlocked 的成功创建分支；
+        //       唯一减少点 = checkTimeouts 的 3 个 erase 站点
+        //       （DEAD-已越过 finalize / DEAD-宽限期到 finalize / stale 清理）。
+        // 全工程 grep 确认 shard.blocks 的 erase 仅在 checkTimeouts——
+        // 新增任何 erase 路径必须同步 fetch_sub，否则计数漂移、
+        // 空分片门控永久失效（漂移方向只会偏大，表现为门控失灵退化为
+        // 全量扫描，不会漏扫）。
+        // 用 atomic：门控读取在锁外（见 checkTimeouts），增减在锁内。
+        // ============================================================
+        std::atomic<size_t> live_blocks_{0};
     };
+
     std::array<Shard, SHARD_COUNT> shards_;
 
     inline static size_t shardIndex(uint64_t x) { return (x / SHARD_UNIT) % SHARD_COUNT; }
+    // ---------- [B1] 超时扫描策略 ----------
+    // 扫描周期 10ms：所有超时常量的最小粒度是 RETRY_INTERVAL_US=50ms
+    // （profile 6），10ms 对"何时发起重试"的决策延迟上界仅 10ms
+    // （≈ 一个重试间隔的 20%）；FEC_TIMEOUT 100ms、DEAD_GRACE 500ms
+    // 均有 5× 以上余量，判定逻辑本身不变。
+    static constexpr uint64_t CHECK_TIMEOUT_INTERVAL_US = 10 * 1000;
+    // 上次扫描时刻（steady_clock 微秒）。仅被 checkTimeouts 写，
+    // 调用方为 retransmitWorker 单线程（collectRetransmitRequests 同路径）；
+    // 用 atomic 是防御性（未来新增调用线程时不引入数据竞争）。
+    std::atomic<uint64_t> last_check_time_us_{0};
+
+    // [B2-1] committer_gap_queue_ 满时的丢弃计数（观测用）
+    // 原委见 committerLoop 的 [B2-2]/[B2-3] 改动点。
+    // 命名纪律：不用函数内 static 局部变量计数（本工程 [OBS] 的教训——
+    // "static 局部变量在函数外读不到，等于没有"）。
+    std::atomic<uint64_t> committer_gap_dropped_{0};
 
     // 不加锁的内部版本（调用者必须持有分片锁）
     //
@@ -519,6 +552,17 @@ private:
     std::atomic<uint64_t> retrans_complete_{0};      // [OBS] 块已完成，补发是多余的
 
     std::atomic<uint64_t> retrans_dead_rescued_{0};  // [P0-C] DEAD 块救援计数
+
+    // ============================================================
+    // [AUD-3] 块完成触发来源审计
+    // 原委：悬案 1 的候选实锤——若"注入补齐最后缺包"的路径根本没有
+    // 完成判断（只有 UDP 批路径有），注入永远补不完一个块。
+    // 在两处凑满 K 触发解码/完成的地方分别计数；若注入路径找不到
+    // 对应触发点——不用加了，直接把代码位置记下来，那就是实锤。
+    // ============================================================
+    std::atomic<uint32_t> aud_complete_udp_{0}, aud_complete_inject_{0};
+
+    void auditDumpStalledBlock(uint64_t expected, uint64_t now_us);
 };
 
 } // namespace fec

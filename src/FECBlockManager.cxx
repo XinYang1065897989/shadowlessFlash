@@ -23,7 +23,7 @@ FECBlockManager::FECBlockManager(MultiTierRingBuffer* ring)
     // [OPT] 预热 gf_mul 表，避免首次 decode 时 200us 构造抖动
     (void)shortrs::gf_mul_table();
 
-    startDecodeThreads(std::max(1, (int)std::thread::hardware_concurrency() - 2));
+    startDecodeThreads(std::min(4, std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 2)));
 
     // ★ 修复：不再在构造函数里启动 committer / physicalExecutor。
     //   原因：physicalExecutorLoop 读 on_committed_，而外部 setCommitNotifier
@@ -104,13 +104,16 @@ void FECBlockManager::stopPhysicalExecutor() {
 }
 
 FECBlockState& FECBlockManager::getOrCreateBlockUnlocked(
-        uint64_t blockId, uint8_t profileId, Shard& shard) {
+    uint64_t blockId, 
+    uint8_t profileId, 
+    Shard& shard) {
     auto it = shard.blocks.find(blockId);
     if (it != shard.blocks.end()) return it->second;
     FECBlockState newBlock(blockId, profileId);
     auto result = shard.blocks.emplace(blockId, std::move(newBlock));
-
     blocks_created_total_.fetch_add(1, std::memory_order_relaxed);
+    // [B1-3] 活跃计数唯一增加点（契约见 Shard::live_blocks_ 注释）
+    shard.live_blocks_.fetch_add(1, std::memory_order_relaxed);
     return result.first->second;
 }
 
@@ -716,9 +719,10 @@ void FECBlockManager::processBatchGroup(const BatchBuffer& batch,
         if (block->state == FECBlockState::Accumulating) {
             block->state = FECBlockState::DECODING;
             trigger_decode = true;
+
+            aud_complete_udp_.fetch_add(1, std::memory_order_relaxed);   // [AUD-3]
         }
     }
-
 
     lock.unlock();
 
@@ -1363,8 +1367,7 @@ void FECBlockManager::committerLoop() {
                             // 重发，逐条 WARN 是纯噪声。请求本身每次照发
                             // （收敛依赖重试），只对"新区间"打 DEBUG，量随
                             // 1s 汇总行输出。
-                            if (expected != stat_last_req_start ||
-                                req_end != stat_last_req_end) {
+                            if (expected != stat_last_req_start || req_end != stat_last_req_end) {
                                 LOG_DEBUG("[COMMITTER-RETRANSMIT] 新区间 [%llu, %llu) "
                                         "(gap_end=%llu)",
                                         (unsigned long long)expected,
@@ -1375,10 +1378,28 @@ void FECBlockManager::committerLoop() {
                             }
                             ++stat_req_count;
                             stat_req_msgs += req_end - expected;
+                            // ====================================================
+                            // [B2-2] 请求入队：自旋 → 非阻塞（满则丢 + 计数）
+                            // 原委：原实现 while(!push) CPU_PAUSE() 无限自旋。
+                            // 请求队列 256 深，积压风暴期（300k 日志 REQ
+                            // total_count 滚到 5.6M）队列长期满，committer 把
+                            // 95% CPU 烧在"往满队列里塞"——冻结期水位推进这条
+                            // 唯一不可退让的路径反而停摆。
+                            // 原理：重传请求是"提示"不是"账本"——F5-3 每 500ms
+                            // 重发同一区间、gap 事件每秒重新生成，丢一次的代价
+                            // 只是至多 500ms 的重发延迟；而自旋堵死的是提交本身。
+                            // ====================================================
                             RetransmitRequest rq{expected, req_end};
-
-                            while (!committer_gap_queue_.push(std::move(rq))) {
-                                CPU_PAUSE();
+                            if (!committer_gap_queue_.push(std::move(rq))) {
+                                const uint64_t c = committer_gap_dropped_.fetch_add(
+                                    1, std::memory_order_relaxed);
+                                if (c < 5 || c % 1000 == 0) {
+                                    LOG_DEBUG("[COMMITTER-GAP-DROP] 请求队列满，丢弃 "
+                                            "[%llu,%llu) (count=%llu)",
+                                            (unsigned long long)expected,
+                                            (unsigned long long)req_end,
+                                            (unsigned long long)(c + 1));
+                                }
                             }
                             last_gap_request_us = now_us;
                         }
@@ -1431,18 +1452,28 @@ void FECBlockManager::committerLoop() {
                         LOG_INFO(5000, "[COMMITTER-TAIL-CONFIRMED] expected=%llu sender_wm=%llu",
                                  (unsigned long long)expected,
                                  (unsigned long long)sender_wm);
-                    } else if (at_tail &&
-                               now_us - last_tail_probe_us > TAIL_PROBE_INTERVAL_US) {
-                        const uint64_t probe_end =
-                            expected + static_cast<uint64_t>(FECConfig::DATA_K);
-
+                    } else if (at_tail && now_us - last_tail_probe_us > TAIL_PROBE_INTERVAL_US) {
+                        const uint64_t probe_end = expected + static_cast<uint64_t>(FECConfig::DATA_K);
                         LOG_DEBUG("[COMMITTER-TAIL-PROBE] request seq range [%llu, %llu)",
-                                  (unsigned long long)expected,
-                                  (unsigned long long)probe_end);
-
+                                (unsigned long long)expected, (unsigned long long)probe_end);
+                        // ============================================================
+                        // [B2-3] 尾部探测入队：自旋 → 非阻塞（同 [B2-2]）
+                        // 原委：与 F5-3 共用 committer_gap_queue_(256)，风暴期同样长期满，
+                        // 自旋会把 committer 的 CPU 烧在"往满队列里塞"上。
+                        // 原理：探测同为"提示"语义，500ms 周期重发，丢一次的代价
+                        // 只是至多 500ms 的重发延迟，而自旋堵死的是水位推进。
+                        // ============================================================
                         RetransmitRequest rq{expected, probe_end};
-                        while (!committer_gap_queue_.push(std::move(rq))) {
-                            CPU_PAUSE();
+                        if (!committer_gap_queue_.push(std::move(rq))) {
+                            const uint64_t c = committer_gap_dropped_.fetch_add(
+                                1, std::memory_order_relaxed);
+                            if (c < 5 || c % 1000 == 0) {
+                                LOG_DEBUG("[COMMITTER-GAP-DROP] 尾部探测丢弃 "
+                                        "[%llu,%llu) (count=%llu)",
+                                        (unsigned long long)expected,
+                                        (unsigned long long)probe_end,
+                                        (unsigned long long)(c + 1));
+                            }
                         }
                         last_tail_probe_us = now_us;
                     }
@@ -1455,6 +1486,8 @@ void FECBlockManager::committerLoop() {
                 if (isStallSkipEnabled() && stalled_ms > stallSkipMs() && !pending_map.empty()) {
                     const uint64_t skip_to = pending_map.begin()->first;
                     if (skip_to > expected) {
+                        auditDumpStalledBlock(expected, now_us);   // [AUD-4] skip 瞬间块现场
+
                         // [FIX-LOG3] 真丢数据必须可见：每次新停滞的首条立即
                         // WARN，后续次数/条数进 1s 汇总行。
                         ++stat_skip_count;
@@ -1594,7 +1627,14 @@ void FECBlockManager::committerLoop() {
         }
 
         if (!has_item && pending_map.empty() && !has_pending) {
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            // [B2-4] 100µs → 250µs
+            // 原理：空闲期唤醒 4k/s 替代 10k/s；对新到块拾取延迟的
+            // 增量上界 150µs，远小于 e2e p50=1ms 的延迟预算
+            // （[RX-PERF ②C] 的 1000µs flush 兜底不受影响）。
+            // 注意：instruction_queue_ / commit_queue_ 的 while 自旋
+            // 【刻意不动】——指令与解码结果是"账本"不是"提示"，
+            // 丢失即破坏正确性，满时自旋是正确的背压语义。
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
         }
     }
 
@@ -1635,34 +1675,64 @@ std::vector<uint64_t> FECBlockManager::checkTimeouts() {
     std::vector<uint64_t> retryBlocks;
     std::vector<DecodedBlockInfo> dead_infos;
 
-    uint64_t next_exp = next_expected_seq_.load(std::memory_order_acquire);
+    // ============================================================
+    // [B1-1] 自节流：扫描周期 1ms → 10ms
+    // 原委：retransmitWorker 每 1ms 调一次本函数，每次给 16 个 shard
+    // 各上一次锁、全量 map 遍历。300k msg/s 下活跃块数百~数千，
+    // 扫描本身烧掉近一个核——rx-retwk 90%+ CPU 的主要出处
+    // （300k/500k 两轮双端日志均证实）。
+    // 原理：所有超时常量 ≥50ms，10ms 粒度对重试发起时刻的决策延迟
+    // 上界仅 10ms；DEAD 宽限期到期判定同理（500ms 粒度损 10ms 无感）。
+    // 实现放函数内部而非调用方：本函数有两个调用路径
+    // （retransmitWorker 直调 / collectRetransmitRequests），
+    // 内部自节流一次覆盖全部调用方，且与调用频率解耦。
+    // 注意：提前返回不影响 collectRetransmitRequests 对
+    // committer_gap_queue_ 的排空（排空在 checkTimeouts 之外）。
+    // ============================================================
+    const uint64_t now_check_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now_check_us - last_check_time_us_.load(std::memory_order_relaxed)
+            < CHECK_TIMEOUT_INTERVAL_US) {
+        return retryBlocks;   // 空 = 本轮无重试块（与正常无超时同形态）
+    }
+    last_check_time_us_.store(now_check_us, std::memory_order_relaxed);
 
+    uint64_t next_exp = next_expected_seq_.load(std::memory_order_acquire);
     for (auto& shard : shards_) {
+        // ============================================================
+        // [B1-2] 空分片免锁跳过
+        // live_blocks_ 为零 ⇒ 整片无块，免去一次 mutex + 空遍历。
+        // 健康期大多数分片非空，本门控主要收益在空闲/启动/低负载时段；
+        // 高负载下的大头收益来自 [B1-1] 的周期放大（扫描次数 ↓10×）。
+        // 读在锁外用 relaxed：门控只需"当前大概为空"，
+        // 紧随其后的锁内遍历是精确判定，中间的创建窗口只导致
+        // 一次多锁（无害），不会漏扫已存在的块。
+        // ============================================================
+        if (shard.live_blocks_.load(std::memory_order_relaxed) == 0) continue;
         {
             std::lock_guard<std::mutex> lock(shard.mutex);
             auto it = shard.blocks.begin();
             while (it != shard.blocks.end()) {
                 auto& block = it->second;
-
                 // [P1-3] COMPLETE / DECODING 跳过（DEAD 单独处理）
-                if (block.state == FECBlockState::COMPLETE ||
-                    block.state == FECBlockState::DECODING) {
-                    ++it; continue;
+                if (block.state == FECBlockState::COMPLETE || block.state == FECBlockState::DECODING) {
+                    ++it;
+                    continue;
                 }
-
                 // ====================================================
                 // [P1-3] DEAD 块宽限期处理
-                //   自平衡：committer 已推进过此块（maxSeq < next_exp）
-                //   → 立即 finalize，不占用宽限期资源
-                //   否则按 grace 计时判断：
-                //     - grace 到期 → finalize + erase
-                //     - grace 期内 → 保留（P0-C 救援分支有效）
+                // 自平衡：committer 已推进过此块（maxSeq < next_exp）
+                // → 立即 finalize，不占用宽限期资源
+                // 否则按 grace 计时判断：
+                // - grace 到期 → finalize + erase
+                // - grace 期内 → 保留（P0-C 救援分支有效）
                 // ====================================================
                 if (block.state == FECBlockState::DEAD) {
                     if (block.maxSeq < next_exp) {
                         // committer 已推进过此块，立即 finalize
                         finalizeDeadBlockLocked(block.blockId, shard, dead_infos);
                         it = shard.blocks.erase(it);
+                        shard.live_blocks_.fetch_sub(1, std::memory_order_relaxed);   // [B1-3]
                         continue;
                     }
                     auto grace_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1670,8 +1740,9 @@ std::vector<uint64_t> FECBlockManager::checkTimeouts() {
                     if (grace_us >= FECConfig::DEAD_GRACE_US) {
                         finalizeDeadBlockLocked(block.blockId, shard, dead_infos);
                         it = shard.blocks.erase(it);
+                        shard.live_blocks_.fetch_sub(1, std::memory_order_relaxed);   // [B1-3]
                     } else {
-                        ++it;   // 宽限期内保留
+                        ++it; // 宽限期内保留
                     }
                     continue;
                 }
@@ -1691,6 +1762,7 @@ std::vector<uint64_t> FECBlockManager::checkTimeouts() {
                                   (unsigned long long)(c + 1));
                     }
                     it = shard.blocks.erase(it);
+                    shard.live_blocks_.fetch_sub(1, std::memory_order_relaxed);       // [B1-3]
                     continue;
                 }
 
@@ -1701,53 +1773,40 @@ std::vector<uint64_t> FECBlockManager::checkTimeouts() {
                              (unsigned long long)block.blockId,
                              (unsigned long long)block.minSeq,
                              (unsigned long long)block.maxSeq,
-                             block.retryCount,
-                             static_cast<int>(block.state));
+                             block.retryCount, static_cast<int>(block.state));
                     // [P1-3] 改为进入宽限期，不立即 finalize
-                    markDeadOnlyLocked(block.blockId,
-                                       FECBlockState::DEAD_LIFETIME_TIMEOUT,
-                                       shard);
+                    markDeadOnlyLocked(block.blockId, FECBlockState::DEAD_LIFETIME_TIMEOUT, shard);
                     ++it;
                     continue;
                 }
 
                 uint64_t nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count();
-
                 if (block.state == FECBlockState::RETRY) {
                     if (block.retryCount >= FECConfig::MAX_RETRY_COUNT) {
-                        if (nowUs - block.lastRetryTimeUs >
-                                (uint64_t)FECConfig::RETRY_TIMEOUT_US) {
+                        if (nowUs - block.lastRetryTimeUs > (uint64_t)FECConfig::RETRY_TIMEOUT_US) {
                             // [P1-3] 进入宽限期
-                            markDeadOnlyLocked(block.blockId,
-                                               FECBlockState::DEAD_RETRY_TIMEOUT,
-                                               shard);
+                            markDeadOnlyLocked(block.blockId, FECBlockState::DEAD_RETRY_TIMEOUT, shard);
                             ++it;
                             continue;
                         }
                         ++it;
                         continue;
                     }
-                    if (nowUs - block.lastRetryTimeUs >
-                            (uint64_t)FECConfig::RETRY_INTERVAL_US) {
+                    if (nowUs - block.lastRetryTimeUs > (uint64_t)FECConfig::RETRY_INTERVAL_US) {
                         retryBlockLocked(block.blockId, shard);
                         retryBlocks.push_back(block.blockId);
                     }
                     ++it;
                     continue;
                 }
-
                 if (block.isTimeout(FECConfig::FEC_TIMEOUT_US)) {
-                    // [Q2-W4] 哨兵 → 显式标志。原 OR 式哨兵对真实块 [0,0] 误判
-                    // seq_known=false，块被禁止重传、只能等 DEAD_TIMEOUT；
-                    // 标志判断下它能正常走重试路径。
+                    // [Q2-W4] 哨兵 → 显式标志（理由同 getBlockSeqRange [Q2-W2]）
                     bool seq_known = block.filler_premarked;
                     if (seq_known) {
                         if (block.retryCount >= FECConfig::MAX_RETRY_COUNT) {
                             // [P1-3] 进入宽限期
-                            markDeadOnlyLocked(block.blockId,
-                                               FECBlockState::DEAD_RETRY_EXHAUSTED,
-                                               shard);
+                            markDeadOnlyLocked(block.blockId, FECBlockState::DEAD_RETRY_EXHAUSTED, shard);
                             ++it;
                             continue;
                         }
@@ -1755,9 +1814,7 @@ std::vector<uint64_t> FECBlockManager::checkTimeouts() {
                         retryBlocks.push_back(block.blockId);
                     } else if (block.isTimeout(FECConfig::DEAD_TIMEOUT_US)) {
                         // [P1-3] 进入宽限期
-                        markDeadOnlyLocked(block.blockId,
-                                           FECBlockState::DEAD_RETRY_EXHAUSTED,
-                                           shard);
+                        markDeadOnlyLocked(block.blockId, FECBlockState::DEAD_RETRY_EXHAUSTED, shard);
                         ++it;
                         continue;
                     }
@@ -1766,13 +1823,11 @@ std::vector<uint64_t> FECBlockManager::checkTimeouts() {
             }
         }
     }
-
     for (auto& info : dead_infos) {
         while (!commit_queue_.push(std::move(info))) {
             CPU_PAUSE();
         }
     }
-
     return retryBlocks;
 }
 
@@ -1884,6 +1939,9 @@ void FECBlockManager::injectRetransmittedPacket(uint64_t seq,
                                 info.validCount++;
                             }
                         }
+
+                        aud_complete_inject_.fetch_add(1, std::memory_order_relaxed);       // [AUD-3]
+
                         block.state = FECBlockState::COMPLETE;
                         blocks_completed_total_.fetch_add(1, std::memory_order_relaxed);
                         lock.unlock();
@@ -1921,6 +1979,9 @@ void FECBlockManager::injectRetransmittedPacket(uint64_t seq,
                     info.validCount++;
                 }
             }
+
+            aud_complete_inject_.fetch_add(1, std::memory_order_relaxed);       // [AUD-3]
+
             block.state = FECBlockState::COMPLETE;
             blocks_completed_total_.fetch_add(1, std::memory_order_relaxed);
             lock.unlock();
@@ -1937,6 +1998,8 @@ void FECBlockManager::injectRetransmittedPacket(uint64_t seq,
                 LOG_DEBUG(5000, "[FEC] 重传触发解码: block=[%llu,%llu]",
                     (unsigned long long)block.blockId,
                     (unsigned long long)block.maxSeq);
+
+                aud_complete_inject_.fetch_add(1, std::memory_order_relaxed);
             }
         }
 
@@ -2118,6 +2181,9 @@ void FECBlockManager::injectRetransmittedPacketBatch(
                                     info.validCount++;
                                 }
                             }
+
+                            aud_complete_inject_.fetch_add(1, std::memory_order_relaxed);       // [AUD-3]
+
                             block.state = FECBlockState::COMPLETE;
                             blocks_completed_total_.fetch_add(1, std::memory_order_relaxed);
                             pending_commits.push_back(std::move(info));
@@ -2178,6 +2244,9 @@ void FECBlockManager::injectRetransmittedPacketBatch(
                         info.validCount++;
                     }
                 }
+
+                aud_complete_inject_.fetch_add(1, std::memory_order_relaxed);       // [AUD-3]
+
                 block.state = FECBlockState::COMPLETE;
                 blocks_completed_total_.fetch_add(1, std::memory_order_relaxed);
                 pending_commits.push_back(std::move(info));
@@ -2187,6 +2256,8 @@ void FECBlockManager::injectRetransmittedPacketBatch(
                 if (block.state == FECBlockState::Accumulating || block.state == FECBlockState::RETRY) {
                     block.state = FECBlockState::DECODING;
                     task_queue_.push(block.blockId);
+
+                    aud_complete_inject_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
@@ -2369,6 +2440,48 @@ void FECBlockManager::onHoleSeq(uint64_t seq) {
     //   skipped_msgs_total_ 再经 skipped_msgs_delta 上报给发送端 → 丢失率虚高。
     //   损失统一由 committer 的 validCount==0 分支计一次（见 B-7b）。
     holes_reported_.fetch_add(1, std::memory_order_relaxed);
+}
+
+// ============================================================
+// [AUD-4] 停滞块法证转储（每次 COMMITTER-SKIP 打一行块现场）
+// 修正记录（对照上一版规格）：
+//  ① shardIdx → shardIndex（本工程函数名）；
+//  ② 块表以 minSeq 为 key（本工程 blockId == minSeq），expected>>5 定位
+//     是错的——改用 upper_bound(expected)+prev 反查"包含 expected 的块"
+//     （与 injectRetransmittedPacket 同款算法，双 shard 兜底跨界）；
+//  ③ receivedMask 是数组不是位图；first/last_recv_us 字段不存在，删。
+// ============================================================
+void FECBlockManager::auditDumpStalledBlock(uint64_t expected, uint64_t now_us) {
+    (void)now_us;
+    const size_t s1 = shardIndex(expected);
+    const size_t s0 = (s1 + SHARD_COUNT - 1) % SHARD_COUNT;
+    for (size_t s : {s0, s1}) {
+        auto& shard = shards_[s];
+        std::lock_guard<std::mutex> lk(shard.mutex);
+        auto it = shard.blocks.upper_bound(expected);
+        if (it == shard.blocks.begin()) continue;
+        --it;
+        if (it->second.maxSeq < expected) continue;
+        const auto& blk = it->second;
+        char mask[FECConfig::ACTUAL_N + 1];
+        int ones = 0, missing_data = 0;
+        for (int i = 0; i < FECConfig::ACTUAL_N; ++i) {
+            mask[i] = blk.receivedMask[i] ? '1' : '0';
+            ones += blk.receivedMask[i] ? 1 : 0;
+        }
+        mask[FECConfig::ACTUAL_N] = '\0';
+        for (int i = 0; i < blk.expectedK; ++i) {
+            if (!blk.isFillerMask[i] && !blk.receivedMask[i]) ++missing_data;
+        }
+        LOG_WARN("[AUD-停滞] 块 [%llu,%llu] 含 expected=%llu：mask=[%s] 已收 %d/%d "
+                 "缺数据位 %d | state=%d retry=%d",
+                 (unsigned long long)blk.minSeq, (unsigned long long)blk.maxSeq,
+                 (unsigned long long)expected, mask, ones, FECConfig::ACTUAL_N,
+                 missing_data, (int)blk.state, blk.retryCount);
+        return;
+    }
+    LOG_WARN("[AUD-停滞] expected=%llu 无归属块（UDP 首包全丢或已回收）",
+             (unsigned long long)expected);
 }
 
 } // namespace fec

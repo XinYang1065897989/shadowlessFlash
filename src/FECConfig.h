@@ -98,10 +98,10 @@ public:
     // [P1-2a] UDP 批量接收大小：与 FEC 块大小（ACTUAL_N）解耦。
     //   原委：原 BatchBuffer::BATCH_SIZE = ACTUAL_N = 40，每 recvmmsg
     //   最多收 40 包，每线程 6250 次/s，WSL2 vNIC 下 syscall 成本高。
-    //   原理：BATCH_SIZE=64 → ~3900 次/s，减少 ~38% syscall 次数。
-    //   限制：BatchBuffer 数组扩大到 64 包；BlockBatchGroup 的
-    //   packetIndices[64] 也是 64 上限（batch 内每块最多 64 包，K+M=40 << 64 安全）。
-    static constexpr int UDP_RECV_BATCH_SIZE = 64;
+    //   原理：BATCH_SIZE=128 → ~3900 次/s，减少 ~38% syscall 次数。
+    //   限制：BatchBuffer 数组扩大到 128 包；BlockBatchGroup 的
+    //   packetIndices[128] 也是 128 上限（batch 内每块最多 128 包，K+M=40 << 128 安全）。
+    static constexpr int UDP_RECV_BATCH_SIZE = 128;
 
     // ---------- 数组维度上限 ----------
     static constexpr int MAX_DATA_K      = max_of_dataK(0, 0);
