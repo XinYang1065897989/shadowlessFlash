@@ -1,0 +1,1654 @@
+// NetSender.cxx
+#include "NetSender.h"
+#include "NetMessage.h"
+#include "ZeroCopySend.h"
+#include "Logger.h"
+#include "PlatformUtil.h"
+#include <cstring>
+#include <cerrno>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <fcntl.h>
+#include <arpa/inet.h>
+#include <algorithm>   // [P0-1] std::sort
+#include <netinet/tcp.h>   // TCP_NODELAY（[FIX-THRU-2]）
+
+// ============================================================
+// [SIMD] GF(256) 编码加速
+//   x86: 需 makefile 加 -mssse3（任何 2006 年后的 x86-64 CPU 都支持）
+//   ARM: NEON 默认启用，无需额外参数
+//   未启用时自动回退到标量路径
+// ============================================================
+#if defined(__SSSE3__)
+  #include <tmmintrin.h>
+  #define FEC_HAS_SSSE3 1
+#endif
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  #include <arm_neon.h>
+  #define FEC_HAS_NEON 1
+#endif
+
+// ============================================================
+// [SIMD] 半字节预计算表
+//   get_half_tables().lo[n] = gf_mul(c, n)      (n ∈ [0, 16))
+//   get_half_tables().hi[n] = gf_mul(c, n<<4)   (n ∈ [0, 16))
+//   总大小：256 × 32B = 8KB，一次性初始化，全进程共享
+// ============================================================
+struct HalfNibbleTables {
+    alignas(16) uint8_t lo[256][16];
+    alignas(16) uint8_t hi[256][16];
+};
+
+// ============================================================
+// [SIMD] 半字节表延迟初始化
+//   ★ 不能写成 namespace-scope 变量：lambda 里调用的 gf_mul
+//   依赖 shortrs::g_gf_exp / g_gf_log，这两张表由 ShortRS.cxx
+//   里的静态对象 g_gf_init 填充。跨 TU 的静态初始化顺序未定义
+//   （C++11 §3.6.2），如果本文件先初始化，GF 表全是 0，
+//   半字节表会全部算错。
+//   改成函数内 static：C++11 magic static 保证首次调用时才构造，
+//   而首次调用必然发生在 main 之后（程序运行中），
+//   此时 g_gf_init 早就构造完毕。
+// ============================================================
+static const HalfNibbleTables& get_half_tables() {
+    static const HalfNibbleTables t = []() {
+        HalfNibbleTables table;
+        for (int c = 0; c < 256; ++c) {
+            for (int n = 0; n < 16; ++n) {
+                table.lo[c][n] = shortrs::gf_mul(
+                    static_cast<uint8_t>(c), static_cast<uint8_t>(n));
+                table.hi[c][n] = shortrs::gf_mul(
+                    static_cast<uint8_t>(c), static_cast<uint8_t>(n << 4));
+            }
+        }
+        return table;
+    }();
+    return t;
+}
+
+// ============================================================
+// [SIMD] 单行编码：parity[i] ^= gf_mul(c, data[i])  for i in [0, len)
+//   full_tbl 是 256 字节的完整乘法表（标量尾部使用）
+// ============================================================
+inline void gf256_encode_accum_row(
+    const uint8_t* __restrict__ data,
+    uint8_t*       __restrict__ parity,
+    size_t len,
+    uint8_t c,
+    const uint8_t* __restrict__ full_tbl,
+    /* [P3-3] 表引用提升：免每次调用的守卫读 */
+    const HalfNibbleTables& half) {
+
+#if defined(FEC_HAS_SSSE3)
+    const uint8_t* lo_tbl = half.lo[c];
+    const uint8_t* hi_tbl = half.hi[c];
+
+    const __m128i lo_v   = _mm_load_si128(reinterpret_cast<const __m128i*>(lo_tbl));
+    const __m128i hi_v   = _mm_load_si128(reinterpret_cast<const __m128i*>(hi_tbl));
+    const __m128i mask_0f = _mm_set1_epi8(0x0F);
+
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        __m128i d  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+        __m128i lo = _mm_and_si128(d, mask_0f);
+        __m128i hi = _mm_and_si128(_mm_srli_epi16(d, 4), mask_0f);
+        __m128i r  = _mm_xor_si128(_mm_shuffle_epi8(lo_v, lo),
+                                    _mm_shuffle_epi8(hi_v, hi));
+        __m128i p  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(parity + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(parity + i),
+                          _mm_xor_si128(p, r));
+    }
+    for (; i < len; ++i) {
+        parity[i] ^= full_tbl[data[i]];
+    }
+
+#elif defined(FEC_HAS_NEON)
+    const uint8_t* lo_tbl = half.lo[c];
+    const uint8_t* hi_tbl = half.hi[c];
+
+    // 两张 16B 表拼成 32B 表：索引 [0,15] 查 lo，[16,31] 查 hi
+    uint8x16x2_t tbl = { vld1q_u8(lo_tbl), vld1q_u8(hi_tbl) };
+    const uint8x16_t mask_0f  = vdupq_n_u8(0x0F);
+    const uint8x16_t offset16 = vdupq_n_u8(16);
+
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        uint8x16_t d  = vld1q_u8(data + i);
+        uint8x16_t lo = vandq_u8(d, mask_0f);
+        uint8x16_t hi = vshrq_n_u8(d, 4);
+        uint8x16_t r  = veorq_u8(
+            vqtbl2q_u8(tbl, lo),
+            vqtbl2q_u8(tbl, vaddq_u8(hi, offset16)));
+        uint8x16_t p  = vld1q_u8(parity + i);
+        vst1q_u8(parity + i, veorq_u8(p, r));
+    }
+    for (; i < len; ++i) {
+        parity[i] ^= full_tbl[data[i]];
+    }
+
+#else
+    (void)half;   // 标量回退：表未用，压 unused-parameter 警告
+    // 纯标量回退
+    for (size_t i = 0; i < len; ++i) {
+        parity[i] ^= full_tbl[data[i]];
+    }
+#endif
+}
+
+// [P3-2] 恒等系数行：c==1 时乘法退化为纯 XOR，查表全免。
+// 范德蒙德矩阵第 0 行系数全 1（另有第 0 列），约 15% 的 (i,j) 对
+// 可跳过查表。单独成函数而不改 gf256_encode_accum_row：
+// SIMD 主路径保持原样，[BASELINE] 进货凭证的对比口径不糊。
+inline void gf256_xor_row(
+    const uint8_t* __restrict__ data,
+    uint8_t* __restrict__ parity,
+    size_t len)
+{
+    size_t i = 0;
+#if defined(FEC_HAS_SSSE3)
+    for (; i + 16 <= len; i += 16) {
+        __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+        __m128i p = _mm_loadu_si128(reinterpret_cast<const __m128i*>(parity + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(parity + i),
+                         _mm_xor_si128(p, d));
+    }
+#endif
+    // NEON/标量：普通循环交给编译器自动向量化（XOR 是最易向量化的模式）
+    for (; i < len; ++i) {
+        parity[i] ^= data[i];
+    }
+}
+
+// ============================================================
+// TCP 重传服务优雅退出参数
+// ============================================================
+namespace {
+    constexpr uint64_t TCP_IDLE_MS          = 1500;
+    constexpr uint64_t TCP_IDLE_US          = TCP_IDLE_MS * 1000;
+
+    constexpr uint64_t TCP_MAX_GRACE_MS     = 3000;
+    constexpr uint64_t TCP_MAX_GRACE_US     = TCP_MAX_GRACE_MS * 1000;
+
+    constexpr uint64_t TCP_SELECT_TIMEOUT_US = 100 * 1000;
+
+    inline uint64_t nowUsSinceEpoch() {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+}
+
+#ifdef _WIN32
+  #pragma comment(lib, "ws2_32.lib")
+  static void winsockInit() {
+      static bool inited = false;
+      if (!inited) {
+          WSADATA wsa;
+          WSAStartup(MAKEWORD(2, 2), &wsa);
+          inited = true;
+      }
+  }
+#endif
+
+NetSender::NetSender(const std::string& group, uint16_t mcast_port,
+                     uint16_t tcp_port, WAL& wal)
+    : wal_(wal) {
+#ifdef _WIN32
+    winsockInit();
+#endif
+
+    for (int i = 0; i < NUM_SENDERS; ++i) {
+        udp_socks_[i] = INVALID_SOCK;
+    }
+
+    for (int i = 0; i < NUM_SENDERS; ++i) {
+        socket_t s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCK) {
+            LOG_ERROR_SYS("UDP socket[%d] creation failed", i);
+            exit(1);
+        }
+
+        // ★ SO_REUSEADDR 保留（UDP 下对 TIME_WAIT 无作用，但保留无害）
+        //   SO_REUSEPORT 去掉：4 个 socket 各绑不同源端口，不冲突
+        int reuse = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
+                   reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+        struct sockaddr_in src_addr;
+        std::memset(&src_addr, 0, sizeof(src_addr));
+        src_addr.sin_family      = AF_INET;
+        src_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        // ★ 每个 sender 绑不同源端口 (mcast_port + i)
+        src_addr.sin_port        = htons(mcast_port + i);
+        if (bind(s, reinterpret_cast<struct sockaddr*>(&src_addr),
+                 sizeof(src_addr)) < 0) {
+            LOG_WARN_SYS("UDP socket[%d] bind to port %u failed, "
+                         "falling back to unbound",
+                         i, (unsigned)(mcast_port + i));
+        } else {
+            bound_sockets_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        int sndbuf = 64 * 1024 * 1024;
+        setsockopt(s, SOL_SOCKET, SO_SNDBUFFORCE,
+                   reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
+
+#if !defined(_WIN32)
+        // [MTU] 二次防线：让内核在"包比出口 MTU 大"时直接失败，而不是静默切片。
+        //       主防线是 FECCommon.h 里的编译期断言（确定性）；这里挡的是
+        //       运行期环境差异（网卡 MTU 被改小、走了隧道、VLAN 叠加）。
+        //       注意：IPv4 组播的出口路径对 IP_MTU_DISCOVER 的响应与内核版本有关，
+        //       所以千万不能只靠它 —— 断言才是权威。
+        {
+            int mtu_mode = IP_PMTUDISC_DO;
+            if (setsockopt(s, IPPROTO_IP, IP_MTU_DISCOVER,
+                           reinterpret_cast<const char*>(&mtu_mode),
+                           sizeof(mtu_mode)) < 0) {
+                LOG_WARN_SYS("udp_sock[%d] IP_MTU_DISCOVER=DO 设置失败，"
+                             "超 MTU 的报文可能被静默分片", i);
+            }
+        }
+#endif
+
+        // [FIX-MCAST-LO] 组播出口强制走 loopback —— 仅编译期测试开关
+        // 真实部署必须 MCAST_FORCE_LO=0：远端节点经物理网卡收组播，
+        // 出口指到 lo 等于断供。开关开启时用 WARN 显眼留痕。
+        if (MCAST_FORCE_LO_ENABLED) {
+            struct in_addr lo_if{};
+            lo_if.s_addr = htonl(INADDR_LOOPBACK);
+            if (::setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF,
+                             &lo_if, sizeof(lo_if)) < 0) {
+                LOG_WARN_SYS("udp_sock[%d] IP_MULTICAST_IF=lo 设置失败 "
+                             "(errno=%d)，组播走默认路由", i, errno);
+            } else {
+                LOG_WARN("udp_sock[%d] [测试模式] 组播出口强制走 loopback ✓ "
+                         "(MCAST_FORCE_LO=1，真实部署禁止开启)", i);
+            }
+            unsigned char loop = 1;
+            ::setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+        }
+
+        char tag_buf[32];
+        std::snprintf(tag_buf, sizeof(tag_buf), "udp_sock[%d]", i);
+        checkSocketBuffers(s, tag_buf);
+
+        udp_socks_[i] = s;
+
+        // ★ 每个 sender 的目标：组播地址 + 端口 (mcast_port + i)
+        std::memset(&mcast_addrs_[i], 0, sizeof(mcast_addrs_[i]));
+        mcast_addrs_[i].sin_family = AF_INET;
+        mcast_addrs_[i].sin_port   = htons(mcast_port + i);
+        inet_pton(AF_INET, group.c_str(), &mcast_addrs_[i].sin_addr);
+    }
+
+    tcp_listen_sock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (tcp_listen_sock_ == INVALID_SOCK) {
+        LOG_ERROR_SYS("TCP socket creation failed");
+        exit(1);
+    }
+
+    int reuse = 1;
+    setsockopt(tcp_listen_sock_, SOL_SOCKET, SO_REUSEADDR,
+               &reuse, sizeof(reuse));
+
+    struct sockaddr_in addr_tcp;
+    memset(&addr_tcp, 0, sizeof(addr_tcp));
+    addr_tcp.sin_family = AF_INET;
+    addr_tcp.sin_addr.s_addr = INADDR_ANY;
+    addr_tcp.sin_port = htons(tcp_port);
+    if (bind(tcp_listen_sock_, (struct sockaddr*)&addr_tcp,
+             sizeof(addr_tcp)) < 0) {
+        LOG_ERROR_SYS("TCP bind failed");
+        exit(1);
+    }
+    if (listen(tcp_listen_sock_, 16) < 0) {
+        LOG_ERROR_SYS("TCP listen failed");
+        exit(1);
+    }
+
+    rs_encoder_.reset(new shortrs::ShortRS(FECConfig::DATA_K,
+                                            FECConfig::REDUNDANT_M));
+
+    send_queues_.reserve(NUM_SENDERS);
+    for (int i = 0; i < NUM_SENDERS; ++i) {
+        send_queues_.emplace_back(
+            new MPSCQueue<FECBlock*, PER_SENDER_QUEUE_CAP>());
+    }
+
+    // [MODIFIED] TCP 重传：初始化 epoll + eventfd + slot 数组
+    tcp_epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
+    if (tcp_epoll_fd_ < 0) {
+        LOG_ERROR_SYS("epoll_create1 failed");
+        exit(1);
+    }
+    tcp_shutdown_eventfd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (tcp_shutdown_eventfd_ < 0) {
+        LOG_ERROR_SYS("eventfd failed");
+        exit(1);
+    }
+    for (int i = 0; i < RETRANS_MAX_WORKERS; ++i) {
+        worker_slots_[i].store(INVALID_SOCK, std::memory_order_relaxed);
+    }
+
+    LOG_INFO("NetSender 初始化完成: FEC K=%d M=%d, NUM_SENDERS=%d, "
+             "PER_QUEUE_CAP=%llu, total_queue_cap=%llu, bound_sockets=%d/%d",
+             FECConfig::DATA_K, FECConfig::REDUNDANT_M,
+             NUM_SENDERS,
+             (unsigned long long)PER_SENDER_QUEUE_CAP,
+             (unsigned long long)(NUM_SENDERS * PER_SENDER_QUEUE_CAP),
+             bound_sockets_.load(std::memory_order_relaxed),
+             NUM_SENDERS);
+
+    retransmit_shutdown_.store(false, std::memory_order_relaxed);
+    retransmit_shutdown_time_us_.store(0, std::memory_order_relaxed);
+    retransmit_last_activity_us_.store(0, std::memory_order_relaxed);
+}
+
+NetSender::~NetSender() {
+    stop();
+}
+
+void NetSender::pushData(uint64_t seq, 
+                         const void* data, 
+                         uint32_t len, 
+                         uint8_t fragState) {
+    SenderDataItem item;
+    item.seq = seq;
+    item.len = (len <= MAX_MSG_SIZE) ? len : MAX_MSG_SIZE;
+    // [MODIFIED] P0-2: 直接保存指针，不再 memcpy 256B。
+    //   调用方 DataFetcher 传入 slot.payload（ring slot 内嵌 256B 数组），
+    //   在 processorLoop pop 之前不会被覆盖（见 SenderDataItem 生命周期注释）。
+    //   len == 0 时 memcpy 的 count 为 0，不做任何访问，指针有效性无关。
+    item.payload = static_cast<const uint8_t*>(data);
+    item.fragState = fragState;      // [B-2]
+    while (!input_queue_.push(item)) {
+        CPU_PAUSE();
+    }
+    PROBE_RECORD(PROBE_SEND_RAW, seq, len);
+}
+
+void NetSender::start() {
+    int bound = bound_sockets_.load(std::memory_order_relaxed);
+    if (bound != NUM_SENDERS) {
+        LOG_WARN("[NetSender] 只有 %d/%d 个 sender socket 成功 bind 到源端口，"
+                 "部分流源端口将由内核自动分配（不影响本方案，"
+                 "每流目的端口独立）",
+                 bound, NUM_SENDERS);
+    }
+
+    {
+        int avail = CorePlanner::instance().availableFor(CoreRole::SENDER);
+        if (avail < NUM_SENDERS) {
+            LOG_WARN("[NetSender] 可用核数 %d < NUM_SENDERS %d，"
+                     "部分 sender 将 unbound",
+                     avail, NUM_SENDERS);
+        }
+    }
+
+    // 1. 发送线程池
+    sender_running_.store(true, std::memory_order_relaxed);
+    sender_threads_.reserve(NUM_SENDERS);
+    for (int i = 0; i < NUM_SENDERS; ++i) {
+        sender_threads_.emplace_back(&NetSender::senderLoop, this, i);
+    }
+    LOG_INFO("发送线程池启动，线程数=%d", NUM_SENDERS);
+
+    // 2. 编码线程池
+    auto enc_pool = CorePlanner::instance().acquirePool(
+        CoreRole::ENCODER_POOL, "net-sender-encoder");
+    int num_encoders = enc_pool.empty() ? 4 : (int)enc_pool.size();
+    if (num_encoders < 1) num_encoders = 1;
+    if (num_encoders > 16) num_encoders = 16;
+
+    encoder_running_.store(true, std::memory_order_relaxed);
+    for (int i = 0; i < num_encoders; ++i) {
+        encoder_threads_.emplace_back(&NetSender::FECBlockEncoderLoop, this);
+    }
+    LOG_INFO("编码线程池启动，线程数=%d", num_encoders);
+
+    // 3. 处理器线程
+    processor_running_.store(true, std::memory_order_relaxed);
+    processor_thread_ = std::thread(&NetSender::processorLoop, this);
+
+    // 4. 重传服务（acceptor 单线程 + 每连接 worker）
+    retransmit_running_.store(true, std::memory_order_relaxed);
+    tcp_acceptor_thread_ = std::thread(&NetSender::tcpAcceptorLoop, this);
+    LOG_INFO("TCP 重传 acceptor 启动（worker 上限=%d，区间上限=%d）",
+             RETRANS_MAX_WORKERS, RETRANS_MAX_RANGES);
+}
+
+void NetSender::stop() {
+    // [MODIFIED] P0-1: stop() 幂等。
+    //   首次进入正常执行；二次进入立即返回，避免 CLOSE_SOCKET 误关复用 fd。
+    bool expected = false;
+    if (!stopped_.compare_exchange_strong(expected, true,
+                                          std::memory_order_acq_rel)) {
+        return;
+    }
+    
+    auto t0 = std::chrono::steady_clock::now();
+
+    processor_running_.store(false, std::memory_order_relaxed);
+    if (processor_thread_.joinable()) processor_thread_.join();
+    auto t1 = std::chrono::steady_clock::now();
+
+    encoder_running_.store(false, std::memory_order_relaxed);
+    for (auto& th : encoder_threads_) {
+        if (th.joinable()) th.join();
+    }
+    encoder_threads_.clear();
+    auto t2 = std::chrono::steady_clock::now();
+
+    sender_running_.store(false, std::memory_order_relaxed);
+    for (auto& th : sender_threads_) {
+        if (th.joinable()) th.join();
+    }
+    sender_threads_.clear();
+    auto t3 = std::chrono::steady_clock::now();
+
+    LOG_INFO("\n========== NetSender Drain ==========\n"
+             "  processor_loop: %.3f s\n"
+             "  encoder_loop:   %.3f s\n"
+             "  sender_loop:    %.3f s\n"
+             "  total:          %.3f s\n"
+             "=====================================",
+             std::chrono::duration<double>(t1 - t0).count(),
+             std::chrono::duration<double>(t2 - t1).count(),
+             std::chrono::duration<double>(t3 - t2).count(),
+             std::chrono::duration<double>(t3 - t0).count());
+
+    LOG_INFO("[Sender] UDP 发送完成，TCP 重传服务进入优雅退出模式"
+             "（空闲 %llu ms 或最多 %llu ms 后退出）",
+             (unsigned long long)TCP_IDLE_MS,
+             (unsigned long long)TCP_MAX_GRACE_MS);
+
+    uint64_t now_us = nowUsSinceEpoch();
+    retransmit_shutdown_time_us_.store(now_us, std::memory_order_release);
+    retransmit_last_activity_us_.store(now_us, std::memory_order_release);
+    retransmit_shutdown_.store(true, std::memory_order_release);
+
+    // [MODIFIED] 唤醒 acceptor 的 epoll_wait，让 idle 检查立即生效
+    {
+        uint64_t one = 1;
+        ssize_t w = ::write(tcp_shutdown_eventfd_, &one, sizeof(one));
+        (void)w;
+    }
+
+    ::shutdown(tcp_listen_sock_, SHUT_RDWR);   // 唤醒阻塞在 accept() 的线程
+
+    if (tcp_acceptor_thread_.joinable()) {
+        tcp_acceptor_thread_.join();
+    }
+
+    retransmit_running_.store(false, std::memory_order_release);
+
+    // [MODIFIED] 关闭 epoll 与 eventfd
+    if (tcp_epoll_fd_ >= 0)          { ::close(tcp_epoll_fd_);          tcp_epoll_fd_ = -1; }
+    if (tcp_shutdown_eventfd_ >= 0)  { ::close(tcp_shutdown_eventfd_);  tcp_shutdown_eventfd_ = -1; }
+}
+
+void NetSender::processorLoop() {
+    int core = CorePlanner::instance().acquireExclusive(
+                    CoreRole::PROCESSOR, 
+                    "net-sender-processor"
+                );
+    if (core >= 0) pin_thread_to_core(core);
+
+    LOG_INFO("数据处理器线程启动");
+    FECBlock* current = nullptr;
+    uint64_t processed = 0;
+
+    constexpr int64_t IDLE_FLUSH_MS = 50;
+    constexpr int BATCH_POP = 64;
+
+    auto last_data_time = std::chrono::steady_clock::now();
+
+    auto flush_current = [&](FlushReason reason) {
+        if (current && current->k >= FECConfig::K_MIN) {
+            current->flushReason = reason;
+            PROBE_RECORD(PROBE_SEND_ENCODE, current->dataSeqs[0], current->k);
+
+            // [MODIFIED] 背压：encode_queue_ 达到高水位时阻塞等待。
+            //   FECBlockEncoderLoop 仍在排空队列，所以这里会自然解除阻塞。
+            //   yield() 让出 CPU，避免与 encoder 线程争锁。
+            while (true) {
+                {
+                    std::lock_guard<std::mutex> lk(encode_mu_);
+                    if (encode_queue_.size() < ENCODE_QUEUE_HIGH_WATERMARK) {
+                        encode_queue_.push_back(current);
+                        break;
+                    }
+                }
+                std::this_thread::yield();
+            }
+        } else {
+            delete current;
+        }
+        current = nullptr;
+    };
+
+    SenderDataItem batch[BATCH_POP];
+
+    while (processor_running_.load(std::memory_order_relaxed)) {
+        int n = 0;
+
+        while (n < BATCH_POP && input_queue_.pop(batch[n])) {
+            ++n;
+        }
+
+        if (n == 0) {
+            std::this_thread::yield();
+
+            if (current && current->k >= FECConfig::K_MIN) {
+                auto now = std::chrono::steady_clock::now();
+                auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - last_data_time).count();
+
+                if (idle_ms >= IDLE_FLUSH_MS) {
+                    LOG_DEBUG("[FEC] 块 %u 空闲超时组装完成: 序号 %llu ~ %llu, "
+                              "数据包数 %d, idle=%lldms",
+                              current->blockId,
+                              (unsigned long long)current->dataSeqs[0],
+                              (unsigned long long)current->dataSeqs[current->k - 1],
+                              current->k,
+                              (long long)idle_ms);
+                    flush_current(FlushReason::FLUSH_TIMEOUT);
+                    last_data_time = now;
+                }
+            }
+            continue;
+        }
+
+        for (int i = 0; i < n; ++i) {
+            // [B-3] 块内 seq 必须连续：接收端按 seq = minSeq + packetIndex 还原，
+            //       中间有洞会让洞之后的所有消息整体前移一位（内容与 seq 错配），
+            //       且错配后的载荷长度/CRC 都合法，业务侧无法发现。
+            //       DataFetcher 跳到空洞时会产生这种不连续，因此这里必须切块，
+            //       让"洞"落在块边界上，由接收端的空洞语义（markEmpty）处理。
+            if (current && current->k > 0 &&
+                batch[i].seq != current->dataSeqs[current->k - 1] + 1) {
+                LOG_WARN(1000, "[SENDER-GAP] seq 不连续 %llu -> %llu，切块",
+                         (unsigned long long)current->dataSeqs[current->k - 1],
+                         (unsigned long long)batch[i].seq);
+                flush_current(FlushReason::FLUSH_GAP);   // 或复用 FLUSH_TIMEOUT
+                current = nullptr;
+            }
+            if (!current) {
+                uint16_t id = fec_block_id_counter_.fetch_add(1, std::memory_order_relaxed);
+                current = new FECBlock(id, FECConfig::currentProfile);
+            }
+
+            size_t offset = current->k * FECConfig::SYMBOL_SIZE;
+            memcpy(&current->buffer[offset], batch[i].payload, batch[i].len);
+            current->dataSeqs[current->k] = batch[i].seq;
+            current->dataLens[current->k] = batch[i].len;
+            current->fragStates[current->k] = batch[i].fragState;   // [B-2]
+            current->k++;
+            ++processed;
+
+            if (current->isFull()) {
+                flush_current(FlushReason::FLUSH_FULL);
+            }
+        }
+
+        last_data_time = std::chrono::steady_clock::now();
+    }
+
+    // drain
+    SenderDataItem item;
+
+    while (input_queue_.pop(item)) {
+        // [B-3] 块内 seq 必须连续：接收端按 seq = minSeq + packetIndex 还原，
+        //       中间有洞会让洞之后的所有消息整体前移一位（内容与 seq 错配），
+        //       且错配后的载荷长度/CRC 都合法，业务侧无法发现。
+        //       DataFetcher 跳到空洞时会产生这种不连续，因此这里必须切块，
+        //       让"洞"落在块边界上，由接收端的空洞语义（markEmpty）处理。
+        if (current && current->k > 0 &&
+            item.seq != current->dataSeqs[current->k - 1] + 1) {
+            // [FIX-1] drain 循环里没有 batch/i（那是上面 while(pop) 的局部数组），
+            //   这里只能取 item.seq。原来直接照抄 batch[i].seq 会编译不过。
+            LOG_WARN(1000, "[SENDER-GAP] seq 不连续 %llu -> %llu，切块",
+                        (unsigned long long)current->dataSeqs[current->k - 1],
+                        (unsigned long long)item.seq);
+            flush_current(FlushReason::FLUSH_GAP);   // 或复用 FLUSH_TIMEOUT
+            current = nullptr;
+        }
+        if (!current) {
+            uint16_t id = fec_block_id_counter_.fetch_add(1, std::memory_order_relaxed);
+            current = new FECBlock(id, FECConfig::currentProfile);
+        }
+        size_t offset = current->k * FECConfig::SYMBOL_SIZE;
+        memcpy(&current->buffer[offset], item.payload, item.len);
+        current->dataSeqs[current->k] = item.seq;
+        current->dataLens[current->k] = item.len;
+        current->fragStates[current->k] = item.fragState;   // [B-2]
+        current->k++;
+        ++processed;
+        if (current->isFull()) {
+            flush_current(FlushReason::FLUSH_FULL);
+        }
+    }
+    flush_current(FlushReason::FLUSH_EOF);
+
+    processed_count_.fetch_add(processed, std::memory_order_relaxed);
+    LOG_INFO("数据处理器线程退出，共处理 %llu 条消息",
+             (unsigned long long)processed);
+}
+
+void NetSender::FECBlockEncoderLoop() {
+    static std::atomic<int> enc_idx{0};
+    int my_idx = enc_idx.fetch_add(1, std::memory_order_relaxed);
+
+    auto pool = CorePlanner::instance().acquirePool(
+                    CoreRole::ENCODER_POOL, 
+                    "net-sender-encoder"
+                );
+
+    if (!pool.empty()) {
+        int core = pool[my_idx % pool.size()];
+        pin_thread_to_core(core);
+    }
+
+    static std::once_flag fec_check_flag;
+    std::call_once(fec_check_flag, []() {
+        LOG_INFO("[FEC-CHECK] profile=%s DATA_K=%d REDUNDANT_M=%d "
+                 "ACTUAL_N=%d BATCH_SIZE=%d",
+                 FECConfig::profileName,
+                 FECConfig::DATA_K, FECConfig::REDUNDANT_M,
+                 FECConfig::ACTUAL_N, FECConfig::BATCH_SIZE);
+    });
+
+    // ============================================================
+    // [P0-1] 预计算乘法表
+    //   s_mul_tables[c][x] = gf_mul(c, x)
+    //   编码内层从 gf_mul（含分支 + 2 次表查找）变成一次查表
+    //   大小：256×256 = 64KB，只读，进程内一份，全编码线程共享
+    //   C++11 magic static：线程安全初始化，仅首次进入时执行
+    // ============================================================
+    static const uint8_t (*s_mul_tables)[256] =
+        []() -> const uint8_t (*)[256] {
+            static uint8_t tables[256][256];
+            for (int c = 0; c < 256; ++c) {
+                for (int x = 0; x < 256; ++x) {
+                    tables[c][x] = shortrs::gf_mul(
+                        static_cast<uint8_t>(c),
+                        static_cast<uint8_t>(x));
+                }
+            }
+            return tables;
+        }();
+
+    // const int data_k = FECConfig::DATA_K;
+    const int red_m  = FECConfig::REDUNDANT_M;
+
+    // [P0-1] 当前 profile 的编码矩阵行指针
+    //   非 static：防止多实例 NetSender 时指针指向别的实例
+    std::vector<const uint8_t*> mat_rows;
+    mat_rows.reserve(red_m);
+    for (int i = 0; i < red_m; ++i) {
+        mat_rows.push_back(rs_encoder_->mat_row(i));
+    }
+
+    // [P3-3] 半字节表引用每线程取一次：原先在 gf256_encode_accum_row 里
+    // 每个 (j,i) 对调两次 get_half_tables()——每次一个 magic-static 守卫读，
+    // 256 对/块 → ~512 次守卫读/块，纯开销。提升后一次取引用，函数变纯。
+    const HalfNibbleTables& half_tables = get_half_tables();
+    (void)half_tables;   // 标量回退构建下未使用，压 unused 警告
+
+    constexpr int BATCH_TAKE = 4;
+
+    uint64_t encoded_blocks = 0;
+    FECBlock* blocks[BATCH_TAKE];
+
+    // [BASELINE] 保留统计，优化后同口径对比
+    // [FIX-SAMPLE] 采样无界增长修复：封顶 1<<16 后原地对半抽稀。
+    // 原委：push_back 每块 4B，25k 块/s → ~100KB/s → ~360MB/小时，
+    //       长跑进程缓慢吃内存。
+    // 原理：满 kSampleCap 时保留偶数位——旧样本从"每 S 块一个"变为
+    //       "每 2S 块一个"，与新步长等密度 → 新旧样本等权；
+    //       步长翻倍后覆盖时间跨度 ×2，内存恒定 256KB/线程。
+    //       对数抽稀永不溢出：步长达到 2^32 需 ~10^14 块，远超进程寿命；
+    //       tick 用 uint64，wrap 不可达。
+    //       已知代价：抽稀会丢弃个别极值样本——max 可能低估，
+    //       P50/P90/P99 口径不受影响（等权抽样下无偏）。
+    constexpr size_t kSampleCap = 1u << 16;   // 65536 条 × 4B = 256KB
+    uint64_t sample_tick = 0;
+    uint64_t sample_stride = 1;
+    std::vector<uint32_t> encode_us_samples;
+    encode_us_samples.reserve(kSampleCap);
+
+    while (true) {
+        int n = 0;
+        {
+            std::lock_guard<std::mutex> lk(encode_mu_);
+            while (n < BATCH_TAKE && !encode_queue_.empty()) {
+                blocks[n++] = encode_queue_.front();
+                encode_queue_.pop_front();
+            }
+            if (n == 0 && !encoder_running_.load(std::memory_order_relaxed)) {
+                break;
+            }
+        }
+
+        if (n == 0) {
+            std::this_thread::yield();
+            continue;
+        }
+
+        for (int bi = 0; bi < n; ++bi) {
+            FECBlock* block = blocks[bi];
+            const int actualK = block->k;
+
+            auto t0 = std::chrono::steady_clock::now();
+
+            // ============================================================
+            // [P0-1] 编码主循环重排
+            //
+            // 旧实现：外层 b（字节位置），内层 i（冗余行），最内层 j（数据包）
+            //   - 每 b 迭代要从 32 个不同 cache line 各读 1 字节
+            //   - 每字节调 gf_mul 一次（含分支 + 2 次表查找）
+            //
+            // 新实现：外层 j（数据包），内层 i（冗余行），最内层 b（字节位置）
+            //   - data_j 一次加载，复用于 red_m 个冗余行
+            //   - 内层只做 tbl[data_j[b]] 查表 + XOR：无分支、无依赖链
+            //   - 编译器可自动向量化
+            //
+            // 直接使用 block->buffer 的冗余区作为累加缓冲：
+            //   冗余区起点 = DATA_K * SYMBOL_SIZE = 8192
+            //   每行 SYMBOL_SIZE = 256 字节 = 4 cache line
+            //   无需最后的 memcpy 写回
+            // ============================================================
+            uint8_t (*parity_acc)[FECConfig::SYMBOL_SIZE] =
+                reinterpret_cast<uint8_t (*)[FECConfig::SYMBOL_SIZE]>(
+                    &block->buffer[FECConfig::DATA_K * FECConfig::SYMBOL_SIZE]);
+
+            std::memset(parity_acc, 0, red_m * FECConfig::SYMBOL_SIZE);
+
+            for (int j = 0; j < actualK; ++j) {
+                const uint8_t* data_j =
+                    &block->buffer[j * FECConfig::SYMBOL_SIZE];
+
+                int len_j = static_cast<int>(block->dataLens[j]);
+                if (len_j > static_cast<int>(FECConfig::SYMBOL_SIZE)) {
+                    len_j = static_cast<int>(FECConfig::SYMBOL_SIZE);
+                }
+                if (len_j <= 0) continue;
+
+                for (int i = 0; i < red_m; ++i) {
+                    const uint8_t c = mat_rows[i][j];
+                    if (c == 0) continue;
+                    if (c == 1) {
+                        // [P3-2] 恒等系数：纯 XOR，免查表
+                        gf256_xor_row(data_j, parity_acc[i], static_cast<size_t>(len_j));
+                        continue;
+                    }
+                    gf256_encode_accum_row(data_j, parity_acc[i], static_cast<size_t>(len_j),
+                                        c, s_mul_tables[c], half_tables);
+                }
+            }
+
+            auto t1 = std::chrono::steady_clock::now();
+            uint32_t us = static_cast<uint32_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    t1 - t0).count());
+            // [FIX-SAMPLE] 步长采样：满则原地对半抽稀再入列
+            ++sample_tick;
+            if ((sample_tick % sample_stride) == 0) {
+                if (encode_us_samples.size() >= kSampleCap) {
+                    for (size_t si = 0; si < kSampleCap / 2; ++si) {
+                        encode_us_samples[si] = encode_us_samples[2 * si];
+                    }
+                    encode_us_samples.resize(kSampleCap / 2);
+                    sample_stride <<= 1;
+                }
+                encode_us_samples.push_back(us);
+            }
+
+            PROBE_RECORD(PROBE_FEC_ENCODE, block->dataSeqs[0],
+                         (block->blockId << 16) | block->k);
+            fec_stats_.blocksEncoded.fetch_add(1, std::memory_order_relaxed);
+
+            const int qidx = routeBlock(block);
+            while (!send_queues_[qidx]->push(block)) {
+                CPU_PAUSE();
+            }
+            ++encoded_blocks;
+        }
+    }
+
+    // [BASELINE] 统计输出
+    if (!encode_us_samples.empty()) {
+        std::sort(encode_us_samples.begin(), encode_us_samples.end());
+        size_t n_samples = encode_us_samples.size();
+        uint64_t sum = 0;
+        for (auto v : encode_us_samples) sum += v;
+
+        uint64_t avg_us = sum / n_samples;
+        uint32_t p50 = encode_us_samples[n_samples * 50 / 100];
+        uint32_t p90 = encode_us_samples[n_samples * 90 / 100];
+        uint32_t p99 = encode_us_samples[n_samples * 99 / 100];
+
+        LOG_INFO("[FEC-ENCODE-BASELINE] thread=%d n=%zu stride=%llu "
+                 "avg=%llu us P50=%u P90=%u P99=%u min=%u max=%u",
+                 my_idx, n_samples, 
+                 (unsigned long long)sample_stride,
+                 (unsigned long long)avg_us,
+                 p50, p90, p99,
+                 encode_us_samples.front(), encode_us_samples.back());
+    }
+
+    encoded_count_.fetch_add(encoded_blocks, std::memory_order_relaxed);
+    LOG_INFO("编码线程退出，共编码 %llu 个 FEC 块",
+             (unsigned long long)encoded_blocks);
+}
+
+void NetSender::senderLoop(int idx) {
+    std::string tag = "net-sender-sender-" + std::to_string(idx);
+    int core = CorePlanner::instance().acquireExclusive(CoreRole::SENDER, tag);
+    if (core >= 0) {
+        pin_thread_to_core(core);
+        LOG_INFO("Sender[%d] bound to core %d", idx, core);
+    } else {
+        LOG_WARN("Sender[%d] unbound (no core available)", idx);
+    }
+
+    LOG_INFO("Sender[%d] thread started, socket=%d",
+             idx, (int)udp_socks_[idx]);
+
+    std::unique_ptr<BatchBuffer> local_batch(new BatchBuffer());
+    MPSCQueue<FECBlock*, PER_SENDER_QUEUE_CAP>* my_queue = send_queues_[idx].get();
+    socket_t my_sock = udp_socks_[idx];
+
+    uint64_t sm_total_us = 0;
+    uint64_t sm_max_us   = 0;
+    uint64_t sm_count    = 0;
+    uint64_t sm_partial  = 0;
+    uint64_t sm_error    = 0;
+    uint64_t sm_sent_total = 0;
+
+    while (true) {
+        FECBlock* block = nullptr;
+        if (!my_queue->pop(block)) {
+            if (!sender_running_.load(std::memory_order_relaxed)) break;
+            std::this_thread::yield();
+            continue;
+        }
+
+        const int totalPackets = FECConfig::ACTUAL_N;
+        const uint64_t minSeq = block->dataSeqs[0];
+        const uint64_t maxSeq = block->dataSeqs[block->k - 1];
+
+        local_batch->reset();
+        local_batch->count = totalPackets;
+
+        // [B-2] 块级末片位图：一次算好，块内 40 个包全填同一个值。
+        //   "末片"= LAST 或 SINGLE —— 这两个状态都表示"一条消息在这里收尾"。
+        uint32_t endMask = 0;
+        for (int j = 0; j < block->k; ++j) {
+            const uint8_t st = block->fragStates[j];
+            if (st == FRAG_LAST || st == FRAG_SINGLE) endMask |= (1u << j);
+        }
+
+        for (int packetIndex = 0; packetIndex < totalPackets; ++packetIndex) {
+            PacketHeader* hdr = local_batch->getHeader(packetIndex);
+            const bool isRedundant = (packetIndex >= FECConfig::DATA_K);
+            const bool isFiller    = (packetIndex >= block->k) &&
+                                     (packetIndex < FECConfig::DATA_K);
+
+            uint32_t packetLen;
+            if (packetIndex < block->k) packetLen = block->dataLens[packetIndex];
+            else if (isRedundant)       packetLen = FECConfig::SYMBOL_SIZE;
+            else                        packetLen = 0;
+
+            hdr->minSeq      = minSeq;
+            hdr->maxSeq      = maxSeq;
+            hdr->packetIndex = static_cast<uint16_t>(packetIndex);
+            hdr->flags       = packFlags(isRedundant, isFiller, block->profileId);
+            const uint8_t st =
+                (packetIndex < block->k) ? static_cast<FragStateEnum>(block->fragStates[packetIndex])
+                                        : FRAG_UNKNOWN;   // 冗余/filler 没有分片语义
+            hdr->fragState   = st;
+            hdr->endMask     = endMask;
+            // lastFragLen 只在"本片是末片"时有效；非末片填 0（接收端按 endMask 判断，不会读它）
+            hdr->lastFragLen = static_cast<uint8_t>(
+                (packetIndex < block->k && (st == FRAG_LAST || st == FRAG_SINGLE))
+                    ? (packetLen & 0xFFu) : 0u);
+            hdr->version     = FECConfig::PROTOCOL_VERSION;
+            hdr->flushReason = block->flushReason;
+            hdr->crc         = 0;
+
+            if (packetLen > 0) {
+                const uint8_t* payloadPtr =
+                    block->buffer + packetIndex * FECConfig::SYMBOL_SIZE;
+                hdr->crc = crc32_calc(payloadPtr, packetLen);
+            }
+
+            struct iovec* iov = &local_batch->iovs[packetIndex * 2];
+            iov[0].iov_base = hdr;
+            iov[0].iov_len  = sizeof(PacketHeader);
+            iov[1].iov_base = block->buffer + packetIndex * FECConfig::SYMBOL_SIZE;
+            iov[1].iov_len  = packetLen;
+
+            struct mmsghdr* msg = &local_batch->msgs[packetIndex];
+            msg->msg_hdr.msg_name    = &mcast_addrs_[idx];
+            msg->msg_hdr.msg_namelen = sizeof(mcast_addrs_[idx]);
+            msg->msg_hdr.msg_iov     = iov;
+            msg->msg_hdr.msg_iovlen  = 2;
+            msg->msg_hdr.msg_flags   = 0;
+            msg->msg_len             = 0;
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        int ret = sendmmsg(my_sock, local_batch->msgs, totalPackets, 0);
+        auto t1 = std::chrono::steady_clock::now();
+
+        uint64_t us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+        sm_total_us += us;
+        sm_count++;
+        if (us > sm_max_us) sm_max_us = us;
+
+        if (ret != totalPackets) {
+            if (ret < 0) {
+                sm_error++;
+
+#if !defined(_WIN32)
+                // [MTU] EMSGSIZE(90) 只可能是"包比 MTU 大"：这台机器的 SYMBOL_BYTES
+                //       与实际链路 MTU 不匹配。这是配置问题，不是网络抖动，必须点名。
+                if (errno == EMSGSIZE) {
+                    LOG_ERROR("Sender[%d] 数据报超过 MTU：SYMBOL_BYTES=%u + 包头=%u "
+                              "超出 %u 字节预算（NIC_MTU_BYTES=%u）；"
+                              "请调小 SYMBOL_BYTES，或把 NIC_MTU_BYTES 改成实际链路 MTU",
+                              idx, (unsigned)FECConfig::SYMBOL_SIZE,
+                              (unsigned)sizeof(PacketHeader),
+                              (unsigned)UDP_PAYLOAD_MAX, (unsigned)NIC_MTU_BYTES);
+                }
+#endif
+                LOG_WARN(1000, "Sender[%d] sendmmsg FAILED: ret=%d errno=%d (%s)",
+                         idx, ret, errno, strerror(errno));
+            } else {
+                sm_partial++;
+                LOG_WARN(1000, "Sender[%d] sendmmsg partial: %d/%d",
+                         idx, ret, totalPackets);
+            }
+        }
+
+        const int sent = (ret > 0) ? ret : 0;
+        sm_sent_total += sent;
+
+        if (sm_count % 10000 == 0) {
+            double avg_us = (double)sm_total_us / (double)sm_count;
+            LOG_INFO("[Sender %d] sendmmsg: avg=%.1f us, max=%llu us, "
+                     "partial=%llu, error=%llu, count=%llu, sent=%llu, "
+                     "packets/block=%d",
+                     idx, avg_us, (unsigned long long)sm_max_us,
+                     (unsigned long long)sm_partial,
+                     (unsigned long long)sm_error,
+                     (unsigned long long)sm_count,
+                     (unsigned long long)sm_sent_total,
+                     totalPackets);
+        }
+
+        udp_sent_.fetch_add(sent, std::memory_order_relaxed);
+        fec_stats_.packetsSent.fetch_add(sent, std::memory_order_relaxed);
+        fec_stats_.dataPacketsSent.fetch_add(block->k, std::memory_order_relaxed);
+        fec_stats_.redundantPacketsSent.fetch_add(FECConfig::REDUNDANT_M,
+                                                  std::memory_order_relaxed);
+        fec_stats_.batchesSent.fetch_add(1, std::memory_order_relaxed);
+
+        delete block;
+    }
+
+    if (sm_count > 0) {
+        double avg_us = (double)sm_total_us / (double)sm_count;
+        LOG_INFO("[Sender %d] FINAL: avg=%.1f us, max=%llu us, "
+                 "partial=%llu, error=%llu, count=%llu, throughput=%.0f blocks/s",
+                 idx, avg_us, (unsigned long long)sm_max_us,
+                 (unsigned long long)sm_partial,
+                 (unsigned long long)sm_error,
+                 (unsigned long long)sm_count,
+                 avg_us > 0 ? 1e6 / avg_us : 0.0);
+    }
+    LOG_INFO("Sender[%d] thread exiting", idx);
+}
+
+// ============================================================
+// [P1-4] TokenBucket 实现
+//   [修复] 去掉全部 const 限定：refillLocked / available 有副作用
+//   （修改 tokens_/last_），项目约定禁用 mutable，因此改为非 const。
+// ============================================================
+NetSender::TokenBucket::TokenBucket(double rate_bytes_per_sec,
+                                     double burst_bytes)
+    : rate_(rate_bytes_per_sec),
+      burst_(burst_bytes),
+      tokens_(burst_bytes),
+      last_(std::chrono::steady_clock::now()) {}
+
+void NetSender::TokenBucket::refillLocked() {
+    auto now = std::chrono::steady_clock::now();
+    double elapsed = std::chrono::duration<double>(now - last_).count();
+    tokens_ = std::min(burst_, tokens_ + elapsed * rate_);
+    last_ = now;
+}
+
+bool NetSender::TokenBucket::tryConsume(double n) {
+    std::lock_guard<std::mutex> lk(mu_);
+    refillLocked();
+    if (tokens_ >= n) {
+        tokens_ -= n;
+        return true;
+    }
+    return false;
+}
+
+void NetSender::TokenBucket::setRate(double bytes_per_sec, double burst_bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    rate_ = bytes_per_sec;
+    burst_ = burst_bytes;
+}
+
+double NetSender::TokenBucket::available() {
+    std::lock_guard<std::mutex> lk(mu_);
+    refillLocked();
+    return tokens_;
+}
+
+// ============================================================
+// tcpAcceptorLoop —— 单线程 epoll acceptor
+//   - 监听 tcp_listen_sock_（新连接）与 tcp_shutdown_eventfd_（退出信号）
+//   - 每次 accept 分配一个 worker slot 并 spawn 一个 worker 线程
+//   - 达 worker 上限时拒绝连接
+//   - 退出前 waitAllWorkersExit()
+// ============================================================
+void NetSender::tcpAcceptorLoop() {
+    struct epoll_event ev;
+    ev.events = EPOLLIN;
+    ev.data.fd = tcp_listen_sock_;
+    if (::epoll_ctl(tcp_epoll_fd_, EPOLL_CTL_ADD, tcp_listen_sock_, &ev) < 0) {
+        LOG_ERROR_SYS("[SENDER-RETRANS] epoll_ctl ADD listen failed");
+        return;
+    }
+    ev.events = EPOLLIN;
+    ev.data.fd = tcp_shutdown_eventfd_;
+    if (::epoll_ctl(tcp_epoll_fd_, EPOLL_CTL_ADD, tcp_shutdown_eventfd_, &ev) < 0) {
+        LOG_ERROR_SYS("[SENDER-RETRANS] epoll_ctl ADD shutdown_eventfd failed");
+        return;
+    }
+
+    constexpr int MAX_EVENTS = 8;
+    struct epoll_event events[MAX_EVENTS];
+    bool listen_down = false;   // ← 新增：监听 fd 已失效，强制退出
+
+    while (retransmit_running_.load(std::memory_order_relaxed)) {
+        int n = ::epoll_wait(tcp_epoll_fd_, events, MAX_EVENTS, 100 /*ms*/);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            LOG_WARN_SYS("[SENDER-RETRANS] epoll_wait failed");
+            break;
+        }
+
+        if (retransmit_shutdown_.load(std::memory_order_acquire)) {
+            uint64_t now     = nowUsSinceEpoch();
+            uint64_t last    = retransmit_last_activity_us_.load(std::memory_order_acquire);
+            uint64_t started = retransmit_shutdown_time_us_.load(std::memory_order_acquire);
+            uint64_t idle_us = now - last;
+            uint64_t since_us = now - started;
+            if (idle_us >= TCP_IDLE_US || since_us >= TCP_MAX_GRACE_US) {
+                LOG_INFO("[SENDER-RETRANS] acceptor 优雅退出: idle=%llu ms, since_shutdown=%llu ms",
+                         (unsigned long long)(idle_us / 1000),
+                         (unsigned long long)(since_us / 1000));
+                break;
+            }
+        }
+
+        for (int i = 0; i < n; ++i) {
+            int fd = events[i].data.fd;
+
+            if (fd == tcp_shutdown_eventfd_) {
+                uint64_t val;
+                ssize_t r = ::read(tcp_shutdown_eventfd_, &val, sizeof(val));
+                (void)r;
+                continue;
+            }
+
+            if (fd != tcp_listen_sock_) continue;
+
+            while (retransmit_running_.load(std::memory_order_relaxed)) {
+                struct sockaddr_in cli;
+                socklen_t clen = sizeof(cli);
+                socket_t client_fd = ::accept(tcp_listen_sock_,
+                                              (struct sockaddr*)&cli, 
+                                              &clen);
+                if (client_fd == INVALID_SOCK) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    // ★ 监听 fd 已被 stop() shutdown（EINVAL）或 close（EBADF）：
+                    //   不可能再有新连接，立即强制退出，不进宽限期空转
+                    if (errno == EINVAL || errno == EBADF || errno == ECONNABORTED) {
+                        LOG_INFO("[SENDER-RETRANS] 监听 fd 已失效 (errno=%d)，acceptor 强制退出",
+                                errno);
+                        listen_down = true;
+                        break;
+                    }
+                    LOG_WARN_SYS("[SENDER-RETRANS] accept failed (errno=%d: %s)", errno, strerror(errno));
+                    break;
+                }
+
+                // [FIX-THRU-2] 原委：默认 SO_SNDBUF（~200KB）装不下 1MB 级响应，
+                // send 阻塞/EAGAIN 使吞吐被缓冲卡死。TCP_NODELAY 确保小响应
+                // 不被 Nagle 拖 40ms。
+                int buf = 64 * 1024 * 1024;
+                setsockopt(client_fd, SOL_SOCKET, SO_SNDBUFFORCE, &buf, sizeof(buf));
+                int nodelay = 1;
+                setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+                int slot = -1;
+                for (int j = 0; j < RETRANS_MAX_WORKERS; ++j) {
+                    socket_t expected = INVALID_SOCK;
+                    if (worker_slots_[j].compare_exchange_strong(
+                            expected, client_fd, std::memory_order_acq_rel)) {
+                        slot = j;
+                        break;
+                    }
+                }
+                if (slot < 0) {
+                    // ★ P0-2: 加 1000ms 窗口
+                    LOG_WARN(1000, "[SENDER-RETRANS] worker 已达上限 %d，拒绝连接 fd=%d",
+                             RETRANS_MAX_WORKERS, (int)client_fd);
+                    CLOSE_SOCKET(client_fd);
+                    continue;
+                }
+
+                {
+                    struct timeval tv;
+                    tv.tv_sec  = 2;
+                    tv.tv_usec = 0;
+                    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO,
+                               reinterpret_cast<const char*>(&tv), sizeof(tv));
+                    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO,
+                               reinterpret_cast<const char*>(&tv), sizeof(tv));
+                }
+
+                worker_count_.fetch_add(1, std::memory_order_relaxed);
+                retransmit_last_activity_us_.store(nowUsSinceEpoch(),
+                                                   std::memory_order_relaxed);
+
+                PROBE_RECORD(PROBE_RETRANSMIT_CONNECT, client_fd, 0);
+                rd_accept_count_.fetch_add(1, std::memory_order_relaxed);
+                LOG_INFO("[SENDER-RETRANS] accepted fd=%d slot=%d worker_count=%d",
+                         (int)client_fd, slot,
+                         worker_count_.load(std::memory_order_relaxed));
+
+                std::thread(&NetSender::tcpClientLoop, this, client_fd, slot).detach();
+            }
+        }
+
+        if (listen_down) break;   // ← 新增：监听已死，跳出外层
+    }
+
+    waitAllWorkersExit();
+    LOG_INFO("[SENDER-RETRANS] acceptor 退出");
+}
+
+// ============================================================
+// tcpClientLoop —— 每个 TCP 连接一个 worker 线程
+//   [MODIFIED] 用 epoll 替代 poll：worker 自建 epoll_fd，只监听 client_fd。
+//   epoll_wait 的 timeout=100ms 用于心跳定时。
+// ============================================================
+void NetSender::tcpClientLoop(socket_t fd, int slot) {
+    // ============================================================
+    // [P1-4] 绑核：TCP 重传 worker 池化绑核
+    //   原委：原 worker 无绑核，与 UDP sender / encoder / WAL 竞争 CPU。
+    //   原理：TCP_RETRANS_POOL 池（默认 4 核），按 worker_id 分配。
+    //   RETRANS_MAX_WORKERS(256) 共享 4 核，不是每个独占。
+    //   核不足返回空 vector，退化为不绑，不影响功能。
+    //   用 worker_id 而非 slot：slot 释放后重用会导致同一核反复分配。
+    // ============================================================
+    {
+        auto pool = CorePlanner::instance().acquirePool(
+            CoreRole::TCP_RETRANS_POOL, "sender-retrans");
+        if (!pool.empty()) {
+            const uint32_t wid = next_worker_id_.fetch_add(
+                1, std::memory_order_relaxed);
+            int core = pool[wid % pool.size()];
+            pin_thread_to_core(core);
+        }
+    }
+    // [MODIFIED] 建 worker 专属 epoll
+    int worker_epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
+    if (worker_epoll_fd < 0) {
+        LOG_ERROR_SYS("[SENDER-RETRANS] worker epoll_create1 failed");
+        CLOSE_SOCKET(fd);
+        worker_slots_[slot].store(INVALID_SOCK, std::memory_order_release);
+        int remaining = worker_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (remaining == 0) {
+            stop_epoch_.fetch_add(1, std::memory_order_release);
+            futex_wake(&stop_epoch_, INT32_MAX);
+        }
+        return;
+    }
+
+    struct epoll_event ev;
+    ev.events = EPOLLIN;
+    ev.data.fd = fd;
+    if (::epoll_ctl(worker_epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+        LOG_ERROR_SYS("[SENDER-RETRANS] worker epoll_ctl ADD fd=%d failed", (int)fd);
+        ::close(worker_epoll_fd);
+        CLOSE_SOCKET(fd);
+        worker_slots_[slot].store(INVALID_SOCK, std::memory_order_release);
+        int remaining = worker_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (remaining == 0) {
+            stop_epoch_.fetch_add(1, std::memory_order_release);
+            futex_wake(&stop_epoch_, INT32_MAX);
+        }
+        return;
+    }
+
+    TCPRetransmitReqHeader req_hdr{};
+    TCPRetransmitRange     ranges[RETRANS_MAX_RANGES];
+    std::vector<uint8_t>   resp_buf(TCP_RETRANS_RESP_MAX);
+
+    uint64_t last_heartbeat_us = nowUsSinceEpoch();
+    constexpr uint64_t HEARTBEAT_INTERVAL_US = 500 * 1000;
+    constexpr int      EPOLL_TIMEOUT_MS      = 100;
+
+    struct epoll_event events[1];
+
+    while (retransmit_running_.load(std::memory_order_relaxed)) {
+        int n = ::epoll_wait(worker_epoll_fd, events, 1, EPOLL_TIMEOUT_MS);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            LOG_WARN_SYS("[SENDER-RETRANS] fd=%d epoll_wait failed", (int)fd);
+            break;
+        }
+
+        // ---------- 心跳（无论有无事件都检查） ----------
+        uint64_t now_us = nowUsSinceEpoch();
+        if (now_us - last_heartbeat_us >= HEARTBEAT_INTERVAL_US) {
+            TCPHeartbeat hb{};
+            hb.type = TCP_HEARTBEAT;
+            hb.max_sent_seq = wal_.peekLatestSeq();
+            hb.min_available_seq = wal_.peekMinAvailableSeq();   // ★ Step 2
+            hb.timestamp_us = now_us;
+            ssize_t w = ::send(fd, &hb, sizeof(hb), 0);
+            if (w == sizeof(hb)) {
+                last_heartbeat_us = now_us;
+                retransmit_last_activity_us_.store(now_us,
+                                                   std::memory_order_relaxed);
+            } else {
+                rd_send_fail_.fetch_add(1, std::memory_order_relaxed);
+                // [FIX] 任何 send 失败都退出 worker。
+                //   SO_SNDTIMEO=2s 后，EAGAIN 意味着对端 2s 内都没读走
+                //   17 字节心跳，几乎确定对端有问题，继续等待只会拖慢
+                //   优雅退出。直接断开。
+                LOG_WARN("[SENDER-RETRANS] fd=%d 心跳发送失败 w=%zd errno=%d",
+                         (int)fd, w, errno);
+                break;
+            }
+        }
+
+        if (n == 0) continue;
+
+        // ---------- 读请求头 ----------
+        ssize_t r = ::recv(fd, &req_hdr, sizeof(req_hdr), MSG_WAITALL);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (r != sizeof(req_hdr)) {
+            LOG_WARN("[SENDER-RETRANS] fd=%d 短读请求头 n=%zd", (int)fd, r);
+            break;
+        }
+        if (req_hdr.type != TCP_RETRANSMIT_REQ_MULTI) {
+            LOG_WARN("[SENDER-RETRANS] fd=%d 未知 type=%u", (int)fd, req_hdr.type);
+            break;
+        }
+        const uint16_t rc = req_hdr.range_count;
+        if (rc == 0 || rc > RETRANS_MAX_RANGES) {
+            LOG_WARN("[SENDER-RETRANS] fd=%d 非法 range_count=%u", (int)fd, rc);
+            break;
+        }
+
+        // ★ Step 6: 累加接收端上报的 skip
+        if (req_hdr.skipped_msgs_delta > 0) {
+            receiver_skipped_msgs_.fetch_add(
+                req_hdr.skipped_msgs_delta, std::memory_order_relaxed);
+            receiver_skipped_last_min_.store(
+                req_hdr.last_skip_min, std::memory_order_relaxed);
+            receiver_skipped_last_max_.store(
+                req_hdr.last_skip_max, std::memory_order_relaxed);
+        }
+
+        retransmit_last_activity_us_.store(nowUsSinceEpoch(),
+                                           std::memory_order_relaxed);
+
+        // ---------- 读区间 ----------
+        const size_t ranges_bytes = (size_t)rc * sizeof(TCPRetransmitRange);
+        r = ::recv(fd, ranges, ranges_bytes, MSG_WAITALL);
+
+        if (r != (ssize_t)ranges_bytes) {
+            LOG_WARN("[SENDER-RETRANS] fd=%d 短读区间 n=%zd/%zu",
+                     (int)fd, r, ranges_bytes);
+            break;
+        }
+
+        retransmit_reqs_.fetch_add(1, std::memory_order_relaxed);
+        rd_req_count_.fetch_add(1, std::memory_order_relaxed);
+
+        // [DIAG-PROBE] 请求到达即对齐"请求区间 vs WAL 窗口"，
+        // 与修改点③的未命中断面配对：先看请求是否本来就在窗外
+        LOG_DEBUG(5000, "[SENDER-RETRANS] fd=%d 请求 %u 区间 [%llu,%llu)..[%llu,%llu) "
+                "vs WAL 窗口 [%llu,%llu]",
+                (int)fd, rc,
+                (unsigned long long)ranges[0].begin, (unsigned long long)ranges[0].end,
+                (unsigned long long)ranges[rc-1].begin, (unsigned long long)ranges[rc-1].end,
+                (unsigned long long)wal_.peekMinAvailableSeq(),
+                (unsigned long long)wal_.peekLatestSeq());
+
+        // ---------- 构造响应 ----------
+        // [F6-4] 响应构造抽成 buildRetransmitResponse，语义见该函数注释
+        size_t used = 0;
+        uint64_t resume_seq = 0;
+        if (!buildRetransmitResponse(fd, ranges, rc, resp_buf, used, resume_seq)) {
+            rd_send_fail_.fetch_add(1, std::memory_order_relaxed);
+            LOG_WARN("[SENDER-RETRANS] fd=%d 响应构造失败，断开", (int)fd);
+            break;
+        }
+
+        // ---------- 发送 ----------
+        size_t sent = 0;
+        bool send_fail = false;
+        while (sent < used) {
+            ssize_t w = ::send(fd, resp_buf.data() + sent, used - sent, 0);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    continue;
+                }
+                LOG_WARN_SYS("[SENDER-RETRANS] fd=%d send 失败", (int)fd);
+                send_fail = true;
+                break;
+            }
+            sent += w;
+        }
+        if (send_fail) break;
+    }
+
+    // ---------- 清理 ----------
+    ::close(worker_epoll_fd);
+    CLOSE_SOCKET(fd);
+    worker_slots_[slot].store(INVALID_SOCK, std::memory_order_release);
+    int remaining = worker_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    LOG_INFO("[SENDER-RETRANS] worker fd=%d slot=%d 退出 (剩余 %d)",
+             (int)fd, slot, remaining);
+    if (remaining == 0) {
+        stop_epoch_.fetch_add(1, std::memory_order_release);
+        futex_wake(&stop_epoch_, INT32_MAX);
+    }
+}
+
+// ============================================================
+// waitAllWorkersExit —— acceptor 退出前等待所有 worker 结束
+//   1. 遍历 slot，shutdown(fd, SHUT_RDWR) 唤醒阻塞的 recv
+//   2. futex 等待 worker_count_ 归零（最后一个 worker 唤醒）
+// ============================================================
+void NetSender::waitAllWorkersExit() {
+    // 1. 强制唤醒所有阻塞中的 worker recv
+    for (int i = 0; i < RETRANS_MAX_WORKERS; ++i) {
+        socket_t fd = worker_slots_[i].load(std::memory_order_acquire);
+        if (fd != INVALID_SOCK) {
+            ::shutdown(fd, SHUT_RDWR);
+        }
+    }
+
+    // 2. futex 等待
+    while (worker_count_.load(std::memory_order_acquire) > 0) {
+        uint32_t cur = stop_epoch_.load(std::memory_order_acquire);
+        if (worker_count_.load(std::memory_order_acquire) == 0) break;
+        futex_wait(&stop_epoch_, cur);
+    }
+
+    LOG_INFO("[SENDER-RETRANS] 所有 worker 已退出");
+}
+
+void NetSender::checkSocketBuffers(socket_t sock, const char* tag) {
+    int actual_sndbuf = 0;
+    socklen_t optlen = sizeof(actual_sndbuf);
+    if (getsockopt(sock, SOL_SOCKET, SO_SNDBUF,
+                   reinterpret_cast<char*>(&actual_sndbuf), &optlen) != 0) {
+        LOG_WARN("[NetSender] %s: getsockopt(SO_SNDBUF) failed, errno=%d",
+                 tag, errno);
+        return;
+    }
+
+    const int requested_sndbuf = 16 * 1024 * 1024;
+
+    if (actual_sndbuf < requested_sndbuf) {
+        static std::atomic<bool> warned{false};
+        bool expected = false;
+        if (!warned.compare_exchange_strong(expected, true)) {
+            return;
+        }
+
+        LOG_WARN("============================================================");
+        LOG_WARN("[NetSender] SO_SNDBUF 被内核截断！");
+        LOG_WARN("  请求值: %d 字节 (%.1f MB)",
+                 requested_sndbuf, requested_sndbuf / 1024.0 / 1024.0);
+        LOG_WARN("  实际值: %d 字节 (%.1f KB)",
+                 actual_sndbuf, actual_sndbuf / 1024.0);
+        LOG_WARN("");
+        LOG_WARN("  这是内核 net.core.wmem_max 上限导致的。");
+        LOG_WARN("  在高吞吐场景下，会导致 sendmmsg 单次耗时增加 ~8 倍，");
+        LOG_WARN("  进而造成下游队列积压，端到端吞吐下降 2-3 倍。");
+        LOG_WARN("");
+        LOG_WARN("  修复方法（需要 root，且需持久化）：");
+        LOG_WARN("    sudo sysctl -w net.core.wmem_max=67108864");
+        LOG_WARN("    sudo sysctl -w net.core.wmem_default=67108864");
+        LOG_WARN("    sudo sysctl -w net.core.rmem_max=67108864");
+        LOG_WARN("    sudo sysctl -w net.core.rmem_default=67108864");
+        LOG_WARN("");
+        LOG_WARN("  持久化到 /etc/sysctl.conf：");
+        LOG_WARN("    echo 'net.core.wmem_max=67108864' | sudo tee -a /etc/sysctl.conf");
+        LOG_WARN("    echo 'net.core.rmem_max=67108864' | sudo tee -a /etc/sysctl.conf");
+        LOG_WARN("============================================================");
+    } else {
+        LOG_INFO("[NetSender] %s: SO_SNDBUF = %d 字节 (%.1f MB) ✓",
+                 tag, actual_sndbuf, actual_sndbuf / 1024.0 / 1024.0);
+    }
+}
+
+// ============================================================
+// [F6-2] 构造重传响应（从 tcpClientLoop 内联代码抽取）
+//
+//   与原实现在三个方向上不同：
+//     a) 不再"一截断就整批放弃"：记录 resume_seq，接收端从断点续请；
+//     b) WAL 查不到的 seq 计入 hole 列表，而不是静默 continue；
+//       （原实现下，接收端永远不知道该 seq 补不上，
+//         只能等 committer 的 1s 停滞兜底，一次丢 8M 条）
+//     c) 空间核算把 hole 区一次预留（64×8=512B），
+//        避免"给 item 预留了空间却被 hole 挤爆"的边界问题。
+//
+//   返回 false 仅表示缓冲区异常（不该发生）。
+// ============================================================
+bool NetSender::buildRetransmitResponse(int fd,
+                                        const TCPRetransmitRange* ranges,
+                                        uint16_t rc,
+                                        std::vector<uint8_t>& buf,
+                                        size_t& used,
+                                        uint64_t& resume_seq) {
+    const size_t kItemOverhead = sizeof(TCPRetransmitBatchItem);
+    const size_t kHoleBytes    = sizeof(uint64_t) * RETRANS_MAX_HOLE;
+
+    used = sizeof(TCPRetransmitBatchHeader);
+    uint16_t item_count = 0;
+    uint32_t total_payload = 0;
+    uint64_t holes[RETRANS_MAX_HOLE];
+    uint16_t hole_count = 0;
+    bool truncated = false;
+    bool bw_limited = false;
+
+    resume_seq = (rc > 0) ? ranges[0].begin : 0;
+
+    for (uint16_t ri = 0; ri < rc && !truncated; ++ri) {
+        uint64_t b = ranges[ri].begin;
+        const uint64_t e = ranges[ri].end;
+        if (b < resume_seq) b = resume_seq;
+        if (b >= e) continue;
+
+        for (uint64_t s = b; s < e; ++s) {
+            // 空间检查（先做，避免后面写入越界）
+            if (used + kItemOverhead + MAX_MSG_SIZE + kHoleBytes
+                    > TCP_RETRANS_RESP_MAX) {
+                truncated = true;
+                break;
+            }
+
+            // ---- 先查 WAL ----
+            // [修复] 顺序调整：原代码先 tryConsume 再查 WAL，
+            //   WAL 边界跳后的请求全是 hole → 每条消耗 272B token 却只输出 8B，
+            //   token 快速耗尽 → 后续有效请求被限流。
+            //   现在先查 WAL：hole 不消耗 token，只有真正返回 payload 才计费。
+            std::shared_ptr<WALSegment> seg;
+            int file_fd = -1;
+            uint64_t payload_offset = 0;
+            uint32_t len = 0, crc = 0;
+            uint8_t fragState = FRAG_UNKNOWN;
+
+            if (!wal_.getRecordLocation(
+                    s, 
+                    seg, 
+                    file_fd, 
+                    payload_offset, 
+                    len, 
+                    fragState, 
+                    crc
+                )) {
+                if (hole_count >= RETRANS_MAX_HOLE) { truncated = true; break; }
+                holes[hole_count++] = s;
+                resume_seq = s + 1;
+                // [DIAG-PROBE] 未命中 → 向 WAL 要镜像断面，区分真/假未命中。
+                // 真（BEHIND/AHEAD）= 上报 hole 是正确动作，WAL 健康；
+                // 假（INDEX/IO）= 发送端账本/网格/IO 故障，带现场告警。
+                // 限流：每 fd 每秒 1 条（诊断冷路径，不允许日志风暴）。
+                {
+                    static thread_local uint64_t probe_win_us = 0;
+                    static thread_local int probe_win_fd = -1;
+                    const uint64_t now_us = nowUsSinceEpoch();
+                    if (fd != probe_win_fd || now_us - probe_win_us >= 1000000) {
+                        WAL::ProbeReport rep;
+                        wal_.probeRetransmitHit(s, rep);
+                        LOG_WARN("[SENDER-RETRANS] fd=%d %s",
+                                    (int)fd, wal_.formatProbeReport(rep).c_str());
+                        probe_win_fd = fd;
+                        probe_win_us = now_us;
+                    }
+                }
+                LOG_DEBUG(5000, "[SENDER-RETRANS] fd=%d seq=%llu 已出 WAL 窗口，上报 hole",
+                            (int)fd, 
+                            (unsigned long long)s
+                        );
+                continue; // ← hole 不消耗 token
+            }
+
+            // ---- 真实 payload：按实际 len 消耗 token ----
+            // [修复] 原代码按 MAX_MSG_SIZE(256B) 上限计费，
+            //   对短消息（len < 256）会浪费 token。改为按实际 len。
+            const double need_bytes = static_cast<double>(kItemOverhead + len);
+            if (!retrans_bw_bucket_.tryConsume(need_bytes)) {
+                if (item_count == 0 && s > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    --s;   // 抵消 for 末尾的 ++s，重试同一 s
+                    continue;
+                }
+                // [P2 收尾] s == 0 时无法 --s 重试（会 underflow），只能截断。
+                //   触发条件：token 耗尽 + 请求从 seq 0 起。极罕见，但要可见。
+                if (item_count == 0 && s == 0) {
+                    LOG_WARN(1000, "[SENDER-RETRANS] fd=%d s==0 且 token 耗尽，"
+                             "返回空响应（接收端会立即重发同一请求）", (int)fd);
+                }
+                truncated = true;
+                bw_limited = true;
+                break;
+            }
+
+            TCPRetransmitBatchItem item;
+            item.seq = s;
+            item.len = static_cast<uint16_t>(len);
+            item.fragState = fragState;
+            std::memcpy(buf.data() + used, &item, sizeof(item));
+            used += sizeof(item);
+
+            if (len > 0) {
+                ssize_t pr = ::pread(file_fd, buf.data() + used, len,
+                                     (off_t)payload_offset);
+                if (pr != (ssize_t)len) {
+                    // pread 失败：回退 item，按 hole 处理
+                    // [修复] 回退 token（罕见路径，可以接受少量"浪费"，
+                    //   但更严谨的做法是回退。这里选择不回退，因为它极少触发）
+                    used -= sizeof(item);
+                    if (hole_count >= RETRANS_MAX_HOLE) {
+                        truncated = true;
+                        break;
+                    }
+                    holes[hole_count++] = s;
+                    resume_seq = s + 1;
+                    LOG_WARN("[SENDER-RETRANS] fd=%d pread 失败 seq=%llu 期望 %u 实际 %zd",
+                             (int)fd, (unsigned long long)s, len, pr);
+                    continue;
+                }
+                used += len;
+                total_payload += len;
+            }
+            ++item_count;
+            resume_seq = s + 1;
+
+            PROBE_RECORD(PROBE_RETRANSMIT_MSG, s, len);
+            retransmit_msgs_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    for (uint16_t i = 0; i < hole_count; ++i) {
+        std::memcpy(buf.data() + used, &holes[i], sizeof(uint64_t));
+        used += sizeof(uint64_t);
+    }
+
+    if (used > TCP_RETRANS_RESP_MAX) {
+        return false;
+    }
+
+    TCPRetransmitBatchHeader resp_hdr{};
+    resp_hdr.type          = TCP_RETRANSMIT_BATCH;
+    resp_hdr.count         = item_count;
+    resp_hdr.hole_count    = hole_count;
+    resp_hdr.total_payload = total_payload;
+    resp_hdr.max_sent_seq  = wal_.peekLatestSeq();
+    resp_hdr.resume_seq    = resume_seq;
+    std::memcpy(buf.data(), &resp_hdr, sizeof(resp_hdr));
+
+    if (truncated || hole_count > 0) {
+        static thread_local uint64_t win_start_us = 0;
+        static thread_local uint64_t win_suppressed = 0;
+        static thread_local int win_fd = -1;
+        const uint64_t now_us = nowUsSinceEpoch();
+        if (fd == win_fd && now_us - win_start_us < 1000000) {
+            ++win_suppressed;
+        } else {
+            if (win_fd >= 0 && win_suppressed > 0) {
+                LOG_WARN("[SENDER-RETRANS] fd=%d 前一秒压制受限响应 %llu 条",
+                         win_fd, (unsigned long long)win_suppressed);
+            }
+            LOG_WARN("[SENDER-RETRANS] fd=%d 响应受限: items=%u holes=%u "
+                     "resume=%llu %s",
+                     (int)fd, item_count, hole_count,
+                     (unsigned long long)resume_seq,
+                     bw_limited ? "[BW-LIMITED]" : "");
+            win_fd = fd; win_start_us = now_us; win_suppressed = 0;
+        }
+    }
+
+    return true;
+}

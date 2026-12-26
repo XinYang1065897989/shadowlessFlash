@@ -1,0 +1,290 @@
+// MultiTierRingBuffer.h
+#pragma once
+
+#include <atomic>
+#include <cstring>
+#include <cstdint>
+#include "Logger.h"
+#include "GlobalConfig.h"      // MAX_MSG_SIZE, TierPolicy
+#include "Probe.h"
+
+// 为什么 seq 放在 Slot 里而不是单独外部数组
+// 让 seq 和 payload 在同一个 cache line (或相邻 cache line) 里，
+// 访问者一次 cache miss 就能同时拿到序号和有效荷载
+struct Slot {
+    uint64_t seq;                   // 物理槽位的逻辑序号
+    uint32_t len;                   // 物理槽位的有效荷载长度
+    // [FRAG-A] 分片层状态 (本阶段的用途：随符号一路带到 WAL/重传；阶段B起用于拼包)
+    //   取值见 GlobalConfig.h 的 FragStateEnum；此处用 uint8_t 而非枚举，避免头文件依赖反转。
+    //   放在 payload 前：8+4+1，编译器补 3 字节对齐到 16，sizeof(Slot) 仍是 272 (对齐免费) 。
+    uint8_t  fragState;             // 分片状态[身份证]
+    uint8_t  payload[MAX_MSG_SIZE]; // MAX_MSG_SIZE 决定物理槽位荷载[规模/尺度]
+};
+
+// ============================================================
+// MultiTierRingBuffer —— 多级环形缓冲区 (变速箱模型) 
+//   职责：只负责物理存储和写入，不感知任何外部组件
+//
+//   核心设计：
+//     1. 正常数据 (UDP 首达) → writeAtSafe + commitBatch
+//     2. 重传数据 (TCP 补包) → writeAt (不推进水位) 
+//     3. write_seq_ 严格单调递增，由 commitBatch 唯一驱动
+// ============================================================
+class MultiTierRingBuffer {
+private:
+    Slot* slots_;
+    // 1.为什么是两个变量：合成一个，就等于“抢到号立即公开”——其他线程会在数据还没落槽时读那个位置，读到撕裂的半成品。两阶段 (抢号 → 落座 → 拉幕) 让“写一半”的数据天然对消费者不可见。
+    // 2.为什么各自 alignas(64)：防伪共享 (false sharing) 。两个都是每秒百万次级别的热点原子，若挤在同一条缓存线，A 核每次写都会把 B 核手里这条线打脏，B 被迫反复重新拉取。各占一条线，互不践踏。
+    // 3.一条隐藏不变式：alloc_seq_ ≥ write_seq_ 恒成立——幕布只能推到“已发票且已落座”的位置。下一节背压公式里的无符号减法安全，全靠它。
+    alignas(64) std::atomic<uint64_t> write_seq_;   // 提交水位 (消费者可见)
+    alignas(64) std::atomic<uint64_t> alloc_seq_;   // 分配指针 (消费者不可见)
+
+public:
+    // ---------- 构造 / 析构 ----------
+    MultiTierRingBuffer() 
+        : slots_(new Slot[MAX_CAP]), 
+          write_seq_(0) {
+        std::memset(slots_, 0, sizeof(Slot) * MAX_CAP);
+    }
+
+    ~MultiTierRingBuffer() {
+        delete[] slots_;
+    }
+    // 不可拷贝/赋值
+    MultiTierRingBuffer(const MultiTierRingBuffer&) = delete;
+    MultiTierRingBuffer& operator=(const MultiTierRingBuffer&) = delete;
+
+    // ---------- 层级信息 ----------
+    static constexpr size_t COUNT = TierPolicy::COUNT;
+    static constexpr size_t MAX_CAP = TierPolicy::max_capacity();
+    static_assert((MAX_CAP & (MAX_CAP - 1)) == 0, "MAX_CAP must be power of 2");
+    // [PARAM] ring 内存 = MAX_CAP × sizeof(Slot)。把 SYMBOL_BYTES 调大而不同步调小
+    //         MAX_CAP，内存会线性膨胀 (1M 槽 × 272B = 266MB；符号翻倍即 1.04GB/进程) 。
+    //         4 层策略 272MB / 6 层策略 1.14GB (L5 终极档 4M 槽) ，故预算按层数分档。
+    //         改大符号前先在这里撞一次墙，比线上 OOM 便宜。
+#ifndef RING_BUDGET_MB
+  #ifdef ENABLE_6_TIER
+    #define RING_BUDGET_MB 1280
+  #else
+    #define RING_BUDGET_MB 320
+  #endif
+#endif
+    static_assert(sizeof(Slot) * MAX_CAP <= (static_cast<size_t>(RING_BUDGET_MB) << 20),
+                  "[PARAM] ring 内存超预算：SYMBOL_BYTES 与 MAX_CAP 必须一并调整");
+
+    static constexpr size_t tierCapacity(size_t idx) {
+        return TierPolicy::tier_capacity(idx);
+    }
+
+    static inline size_t selectTier(uint64_t lag) {
+        return TierPolicy::select_tier(lag);
+    }
+
+    // ---------- 生产者接口 ----------
+    // // 能用, 但实现逻辑和 reserveSeqN 相同, 以简短语义替代
+    // // ---------- 多生产者序号预留(分配)接口 ----------
+    // // CAS原子操作预留序号 (带背压检查，防止覆盖未消费数据) 
+    // inline uint64_t reserveSeq() {
+    //     // 持续地自旋等待序号分配存在饥饿风险
+    //     while (true) {
+    //         // 已分配
+    //         uint64_t cur_alloc = alloc_seq_.load(std::memory_order_acquire);
+    //         // 已提交
+    //         uint64_t cur_write = write_seq_.load(std::memory_order_acquire);
+
+    //         // 已分配但未提交的数据超过整个缓冲区 → 背压
+    //         if (cur_alloc - cur_write >= MAX_CAP) {
+    //             CPU_PAUSE();
+    //             continue;
+    //         }
+    //         // 经典 CAS: compare and switch 操作:
+    //         // 对同一 atomic 变量，同时发生多个 CAS 操作请求
+    //         // 有且只有一个 CAS 操作请求最终操作(抢占)成功[返回true]并修改该变量
+    //         // 其余 CAS 操作失败[返回false]并读到修改后的值
+    //         if (alloc_seq_.compare_exchange_weak(
+    //                 cur_alloc, cur_alloc + 1,
+    //                 std::memory_order_acq_rel)) {
+    //             return cur_alloc;
+    //         }
+    //     }
+    // }
+
+    inline uint64_t reserveSeq() { return reserveSeqN(1); }
+
+    // [FRAG-A] 一次 CAS 预留 n 个连续 seq。
+    //   为什么必须有它：分片的正确性前提是"seq 连续 ⇒ 同一条消息"。
+    //   若逐个 reserveSeq()，4 个 Publisher 的片会交错，这条不变式立刻破产
+    //    (接收端拼包器会把别人的片拼进来) 。把 n 个序号一次性抢占，
+    //   这一段就成了一条不可分割的区间。
+    inline uint64_t reserveSeqN(uint32_t n) {
+        if (n == 0) n = 1;
+        // [GUARD] n 由"单条消息的分片数"决定，物理上远小于 MAX_CAP
+        // 无上界时 n > MAX_CAP 会让背压条件恒真 → while(true) 永久自旋 (活锁)
+        // 调用方无从恢复。响亮失败优于静默挂死：返回 0 = 失败信号
+        // 调用方必须检查 (与 publish 侧的检查配套，两件套修复)
+        if (n > MAX_CAP) {
+            LOG_ERROR("[RING] reserveSeqN: n=%u 超出容量 %llu，拒绝 (调用方 bug) ",
+                    n, (unsigned long long)MAX_CAP);
+            return 0;
+        }
+        while (true) {
+            // 已分配
+            uint64_t cur_alloc = alloc_seq_.load(std::memory_order_acquire);
+            // 已提交
+            uint64_t cur_write = write_seq_.load(std::memory_order_acquire);
+            // 已分配 + 本次要的 n 片 超过整个缓冲区 → 背压 (必须整段放得下) 
+            if (cur_alloc - cur_write + n > MAX_CAP) {
+                CPU_PAUSE();
+                continue;
+            }
+            // 经典 CAS: compare and switch 操作:
+            // 对同一 atomic 变量，同时发生多个 CAS 操作请求
+            // 有且只有一个 CAS 操作请求最终操作(抢占)成功[返回true]并修改该变量
+            // 其余 CAS 操作失败[返回false]并读到修改后的值
+            if (alloc_seq_.compare_exchange_weak(
+                    cur_alloc, 
+                    cur_alloc + n,
+                    std::memory_order_acq_rel)) {
+                return cur_alloc;
+            }
+        }
+    }
+
+    // 写入指定 seq 的槽位 (不推进水位) 
+    inline bool writeAtSafe(uint64_t seq, 
+                            const void* data, 
+                            uint32_t len,
+                            uint8_t fragState = 0) {
+        Slot& s = slots_[seq & (MAX_CAP - 1)];
+        // [FRAG-A] 定长化 + 尾部补零：
+        // 符号恒满 MAX_MSG_SIZE 是阶段 B (FEC 按整符号编码) 的前提 —— 编码器只能
+        // 保护"它当时看到的字节"，尾部若留着上一块的残留，恢复出来的就是垃圾。
+        // 本阶段 len 仍写真实长度 n (下游语义与现在完全一致) ，补零只是把
+        // "多余的那 256-n 字节"提前确定下来。
+        const uint32_t n = (len < MAX_MSG_SIZE) ? len : MAX_MSG_SIZE;
+        if (n > 0) {
+            std::memcpy(s.payload, data, n);
+        }
+        if (n < MAX_MSG_SIZE) {
+            std::memset(s.payload + n, 0, MAX_MSG_SIZE - n);
+        }
+        s.len       = n;
+        s.fragState = fragState;
+        // 最后写 seq 作为"数据已就绪"的标志
+        s.seq = seq;
+        // 写序是 payload → len → seq
+        // 这里没有任何原子操作或内存屏障
+        // 它敢这么写，是因为真正的"发布屏障"在后面的 commitBatch:
+        // 消费者先 acquire 读 writeSeq(), 再读槽位；
+        // commitBatch 的 release-CAS 把之前所有槽位写入"带"过屏障.
+        // 槽位里的 s.seq 是第二道保险:
+        // 消费者校验 slot.seq == my_rseq
+        // 不等说明槽位已被下一圈覆盖
+        return true;
+    }
+
+    // ============================================================
+    // ★ FIX: markEmpty —— FEC committer 跳过某段 seq 时调用
+    //
+    //   场景：committer 判断 [expected, floor) 超出 WAL 窗口，
+    //   一次性跳过。为了让消费者能读到 slot.seq == rseq (正常推进) ，
+    //   必须把这段 seq 的 ring slot 也标记为"就绪但空数据"。
+    //
+    //   与 writeAtSafe 相同的写序：先 len，后 seq (seq 最后写作为
+    //   "数据就绪"的标志) 。len = 0 表示空数据。
+    // ============================================================
+    inline void markEmpty(uint64_t seq) {
+        Slot& s = slots_[seq & (MAX_CAP - 1)];
+        s.len = 0;
+        // [FRAG-A] 空洞不携带任何分片语义：不清零会让上一圈残留的 LAST/FIRST
+        //   把这格误认成"某条消息的结尾/开头"，拼包器因此凭空造出一条消息。
+        s.fragState = FRAG_UNKNOWN;
+        s.seq = seq;   // 最后写 seq 作为就绪标志
+    }
+
+    // ---------- 消费者接口 ----------
+    // 不使用返回 const, 返回的是数值, 外部调用者拿不到引用, 无法修改
+    inline uint64_t writeSeq() const { return write_seq_.load(std::memory_order_acquire); }
+
+    // 函数返回 const 管调用方不能通过引用改内部状态
+    // 函数尾置 const 管函数体内给成员赋值、调用非 const 成员直接报错
+    // [只读] 获取指定 seq 的槽位 (零拷贝访问)
+    inline const Slot& slotAt(uint64_t seq) const {
+        return slots_[seq & (MAX_CAP - 1)];
+    }
+
+    // [P1] 回填空洞专用 (Broker::publishChain 的 enqueue_hole 使用)
+    // 写序与 writeAtSafe 一致：先 len/fragState，最后写 seq 作为就绪标志。
+    // 之所以不直接用 writeAtSafe, 是因为它会把 payload 也 memcpy 一遍
+    // 而 enqueue_hole 只想标记空洞, 不需要 payload
+    // [读写] 这个接口仅在 Broker::publishChain 的 enqueue_hole 使用, 其他地方请勿调用
+    inline Slot& slotAtMut(uint64_t seq) {
+        return slots_[seq & (MAX_CAP - 1)];
+    }
+
+    // ============================================================
+    // commitBatch —— CAS 循环推进水位
+    //   返回值：
+    //     true  = 本次调用成功推进了 write_seq_
+    //     false = 目标 watermark 已被其他线程推进过
+    // ============================================================
+    inline bool commitBatch(uint64_t commit_write_seq) {
+        // acquire 保证拿到的是最新的 write_seq_
+        // 避免同步问题, 防止拿到旧值后覆盖最新[写]后的槽位
+        uint64_t latest_write_seq = write_seq_.load(std::memory_order_acquire);
+        // 待提交水位为 reservedSeqN() / reservedSeqN() 申请到的 seq
+        // 该 seq 已过期, 应重新申请 seq 后提交
+        if (commit_write_seq <= latest_write_seq) {
+            // 按照程序设计逻辑, 不应该到达这里
+            // 但为了防御性编程, 这里记录日志并返回 false, 说明发生了提交竞争
+            PROBE_RECORD(PROBE_WATERMARK_ROLLBACK, latest_write_seq, commit_write_seq);
+            return false;
+        }
+        // CAS 持续尝试推进水位
+        while (true) {
+            if (write_seq_.compare_exchange_weak(
+                    latest_write_seq,
+                    commit_write_seq,
+                    std::memory_order_release,
+                    std::memory_order_acquire
+                )) {
+                // 推进水位成功
+                return true;
+            }
+            
+            if (commit_write_seq <= latest_write_seq) {
+                PROBE_RECORD(PROBE_WATERMARK_ROLLBACK, latest_write_seq, commit_write_seq);
+                return false;
+            }
+        }
+    }
+
+    // ---------- FEC 专用接口 ----------
+    // 单次写入 (不推进水位) ，用于 FEC 收包阶段
+    // [B-2] 与 writeAtSafe 对齐：收 fragState、尾部补零。
+    // 为什么补零：FEC 恢复出来的片，尾部若留着上一圈的字节，
+    // 拼包器拼出来的消息在 CRC 层面是"合法"的 (每片 CRC 各自通过) ，
+    // 内容却是错的 —— 这是最难查的一类错误。
+    inline void writeAt(uint64_t seq, 
+                        const void* data, 
+                        uint32_t len,
+                        uint8_t fragState = FRAG_UNKNOWN) {
+        Slot& s = slots_[seq & (MAX_CAP - 1)];
+        const uint32_t n = (len < MAX_MSG_SIZE) ? len : MAX_MSG_SIZE;
+        if (n > 0) std::memcpy(s.payload, data, n);
+        if (n < MAX_MSG_SIZE) std::memset(s.payload + n, 0, MAX_MSG_SIZE - n);
+        s.len = n;
+        s.fragState = fragState;
+        // seq 赋值代表数据就绪, 理应放在最后
+        s.seq = seq;
+    }
+
+    // 直接获取 payload 指针 (零拷贝访问) 
+    inline uint8_t* getPayloadPtr(uint64_t seq) { return slots_[seq & (MAX_CAP - 1)].payload; }
+
+    inline const uint8_t* getPayloadPtr(uint64_t seq) const { return slots_[seq & (MAX_CAP - 1)].payload; }
+
+    // 当前提交水位 (committer 已推 next_expected_seq_ 之后的位置) 。
+    // [FIX-DELIVER] 供订阅者越过已提交空洞用。
+    inline uint64_t committedWatermark() const { return write_seq_.load(std::memory_order_acquire); }
+};
