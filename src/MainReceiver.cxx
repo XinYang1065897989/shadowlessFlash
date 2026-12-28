@@ -9,13 +9,12 @@
 #include <string>
 #include <memory>
 #include <algorithm>
-#include <cstdlib>
 #include "Broker.h"
 #include "NetReceiver.h"
 #include "MultiTierRingBuffer.h"
 #include "AdaptiveSubscriber.h"
 #include "ConsumerBase.h"
-#include "MsgTypes.h"          // [SER] 业务消息定义（含 MsgTlv.h）
+#include "MsgTypes.h"          // [SER] 业务消息定义 (含 MsgTlv.h) 
 #include "NetMessage.h"
 #include "Coordinator.h"
 #include "Probe.h"
@@ -28,36 +27,33 @@
 #define USE_UNICAST 0
 
 static const char* MCAST_GROUP   = "239.1.1.1";
-static const char* UNICAST_TARGET = "127.0.0.1";
+static const char* SENDER_HOST = "127.0.0.1";
 static const uint16_t MCAST_PORT = 5000;
 static const uint16_t SENDER_TCP = 6000;
 
 // ============================================================
-// [D1-5] 接收端物理核域（编译期常量，理由同 MainSender 的 [D1-5]）
-// 划法：接收域 "7-15,23-31" = 18 逻辑槽：
-//   tcp1(预算保留) + recv4 + disp/agent2 + decode池2
-//   + proc×4 + commit1 + phys1 + retwk1 + retsnd1 = 16 ≤ 18
-// 与发送域 "1-6,16-22" 无交集且无 SMT 兄弟关系（i 与 i+16 成对划域，
-// 双进程从结构上不可能共享物理核）。
+// [D1-5]/[A1-修] 接收端物理核域 (编译期常量，理由同 MainSender 的 [D1-5]) 
+// 划法：接收域 "8-15,24-31" = 16 逻辑槽 ([A1] 4→8 流重划·审核修正版) ：
+//   recv×8 + retsnd1(预留) + disp/agent2 + decode池2 + commit1
+//   + phys1 + proc×1 = 16 装满即止；proc 其余 7 个负载轻
+//    (78k 包/s/线程 ≈ 15-30% CPU) 浮动可接受。
+// 物理核 8-15 整核归属 (与发送域 "1-7,16-23" 零共享物理核——
+// 上一版 23∈RX 与 7∈TX 同属物理核 7 的 SMT 对，本次归位) 。
 // ============================================================
-static const char* RX_CORE_DOMAIN = "7-15,23-31";
+static const char* RX_CORE_DOMAIN = "8-15,24-31";
 
 static const int RUN_SECONDS = 300;
 static const int STAT_INTERVAL = 5;
-
-static const size_t MAX_CONSUMERS = 2048;
 static const size_t CONSUMER_COUNT = 1;
-// [RX-PERF ③] 接收端 UDP payload CRC 校验开关：0=关（可信内网，省 ~0.3-0.6 核）
+// [RX-PERF ③] 接收端 UDP payload CRC 校验开关：0=关 (可信内网，省 ~0.3-0.6 核) 
 #define RX_VERIFY_CRC 0
 // ================================
-
 MultiTierRingBuffer ring;
-Broker broker(ring);   // [WAL-1] 接收端模式 = 无 WAL（类型即模式）
+Broker broker(ring);   // [WAL-1] 接收端模式 = 无 WAL (类型即模式) 
 std::unique_ptr<NetReceiver> net_receiver;
 std::unique_ptr<RootCoordinator> coordinator;
 std::atomic<bool> g_shutdown_requested{false};
 std::atomic<uint64_t> total_received{0};
-
 // ==========================================
 // 信号处理
 // ==========================================
@@ -82,7 +78,7 @@ class BusinessService {
 public:
     void processNormal(uint64_t seq, const void* data, uint32_t len) {
         (void)seq;
-        // [RX-LAT] 端到端延迟采样（1/1000）：Publisher 载荷自带 ms 时间戳
+        // [RX-LAT] 端到端延迟采样 (1/1000) ：Publisher 载荷自带 ms 时间戳
         static ProbeSampler g_e2e_sampler(1000);
         if (len >= 27 && g_e2e_sampler.should_record()) {
             uint64_t ts_ms = 0;
@@ -92,7 +88,7 @@ public:
             (void)m;
 #else
             // 非 SER 路径：载荷头 13 字节 ASCII 毫秒时间戳；zstd 帧首字节不是
-            // 数字，digits_ok 会兜住（压缩帧不会误采）
+            // 数字，digits_ok 会兜住 (压缩帧不会误采) 
             bool digits_ok = true;
             const char* p = static_cast<const char*>(data);
             for (int i = 0; i < 13; ++i) {
@@ -112,7 +108,7 @@ public:
         }
 #if SERIALIZE_ENABLE
         (void)len;
-        // ★ "应用只拿结构体"的兑现点（原注释保留）：m.seq 是 Publisher 自己的
+        // ★ "应用只拿结构体"的兑现点 (原注释保留) ：m.seq 是 Publisher 自己的
         //   序号，与 Broker 全局 seq 无关，勿混用。
         const PubMsg& m = *static_cast<const PubMsg*>(data);
         (void)m;
@@ -137,28 +133,23 @@ int main() {
         CorePlanner::Config cfg;
 
         cfg.smt_aware = false;   // [BUGFIX-6] 同 MainSender，与注释对齐
-
-        // [BUGFIX-5] 池尺寸回归修复（对照 300k 日志实值 decode=2/bg=1）
-        // 域内预算核算（18 槽）：
-        //   tcp1(本端不用但预算保留) + recv4 + disp/agent2 + decode池2
-        //   + proc×4 + commit1 + phys1 + retwk1 + retsnd1 = 16 ≤ 18
-        // reserve 3 → 2：18 槽、需求 ~16，留 2 给晚到的池申请即可；
-        // 留 4 会把 decode 池挤小（decode 在 NetReceiver 构造期申请，
-        // 那时 used 已有 7-8，available=18-8-4=6，预算 2 → 仍拿 2，够用，
-        // 但没必要为假想需求留白过多）。
+        // [BUGFIX-5] 池尺寸回归修复 (对照 300k 日志实值 decode=2/bg=1)
+        // 域内预算核算 (16 槽，[A1-修] 后)：recv×8 + retsnd1 + disp/agent2 + decode池2
+        // + commit1 + phys1 + proc×1 = 16 装满即止；proc 其余 7 个浮动 (≈15-30% CPU)
+        // reserve 2：decode 池在 NetReceiver 构造期申请，available = 16 − 已用 − 2 仍 ≥ 预算 2；
+        // 留 4 没必要 (域已装满，不存在"晚到的池申请")
         cfg.encoder_pool_size    = 0;   // 接收端无编码线程，预算归零
-        cfg.decode_pool_size     = 2;   // 实值恢复（默认 8 会在域内抢 6 核，
-                                        // 挤得 commit/retwk 无核——最危险的一项）
+        cfg.decode_pool_size     = 2;   // 实值恢复 (默认 8 会在域内抢 6 核，
+                                        // 挤得 commit/retwk 无核——最危险的一项) 
         cfg.background_pool_size = 1;   // 实值恢复
         cfg.tcp_retrans_pool_size = 0;  // 接收端 retsnd 走 SENDER 角色独占，本池预算归零
-                                        // 下批 NetReceiver.cxx 到账核对）
         cfg.exclusive_reserve = 2;
 
         // ============================================================
-        // [D1-5] 核域装载：编译期常量 + 合法性自检（取代环境变量方案）
-        // 历史教训（原 [BUGFIX-1]）：环境变量版曾把 TX/RX 写反，
+        // [D1-5] 核域装载：编译期常量 + 合法性自检 (取代环境变量方案) 
+        // 历史教训 (原 [BUGFIX-1]) ：环境变量版曾把 TX/RX 写反，
         // 双进程将落进同一个发送域——常量化后此类错误的显形位置
-        // 从运行环境前移到 code review（TX_/RX_ 命名即身份）。
+        // 从运行环境前移到 code review (TX_/RX_ 命名即身份) 。
         // 自检原委与原理：同 MainSender 的 [D1-5]——常量按 16 物理核
         // 机器硬编码，任一核号越界即整体回退全核 + WARN，不部分采纳。
         // ============================================================
@@ -174,28 +165,28 @@ int main() {
             cfg.domain_cores = rx_dom;
         } else {
             LOG_WARN("[D1] 核域常量 \"%s\" 与本机逻辑核数(%d)不匹配，回退全核"
-                     "（两进程将共享核域，性能模型退回 D1 之前——请修改顶部常量）",
+                     " (两进程将共享核域，性能模型退回 D1 之前——请修改顶部常量) ",
                      RX_CORE_DOMAIN, hw_logical);
         }
         CorePlanner::instance().init(cfg);
         LOG_INFO("[D1] 接收端核域: %s (%zu 逻辑核生效)",
                  RX_CORE_DOMAIN, cfg.domain_cores.size());
-        // [BUGFIX-3] TCP_RETRANS_POOL 预申请已移至 MainSender（发送端角色）
+        // [BUGFIX-3] TCP_RETRANS_POOL 预申请已移至 MainSender (发送端角色) 
     }
 
     log_init(true, "logs/receiver.log", 5 * 1024 * 1024, 3, true);
     configure_logging();
     Probe::instance().start_aggregator(1000);
 
-    // [RX-OBS] 1Hz 线程 CPU% + 内核 UDP 丢包（端口区间 = 组播 4 流）
+    // [RX-OBS] 1Hz 线程 CPU% + 内核 UDP 丢包 (端口区间 = 组播 8 流) 
     static ThreadCpuMonitor g_cpu_mon;
-    g_cpu_mon.start(1000, MCAST_PORT, MCAST_PORT + UDP_STREAMS - 1);
+    g_cpu_mon.start(1000, MCAST_PORT, MCAST_PORT + NET_UDP_LANES - 1);
 
 #if USE_UNICAST
-    LOG_INFO("=== 接收端启动（单播模式，%llu 消费者，类Epoll多分片架构） ===",
+    LOG_INFO("=== 接收端启动 (单播模式，%llu 消费者，类Epoll多分片架构)  ===",
              (unsigned long long)CONSUMER_COUNT);
 #else
-    LOG_INFO("=== 接收端启动（组播模式，%llu 消费者，类Epoll多分片架构） ===",
+    LOG_INFO("=== 接收端启动 (组播模式，%llu 消费者，类Epoll多分片架构)  ===",
              (unsigned long long)CONSUMER_COUNT);
 #endif
     LOG_INFO("发送端 TCP 重传端口: %u", SENDER_TCP);
@@ -242,27 +233,26 @@ int main() {
     };
 #endif
 
-    // ★ FIX (F3): udpRecv 独占物理核（含 SMT 兄弟核）。
-    //   之前用 acquireExclusive 只占主逻辑核，兄弟核被
-    //   decode/committer/physicalExecutor 占用，导致流水线争抢。
-    //   实测中：
-    //     udpRecv[0](16) 与 decode(17) 共享
-    //     udpRecv[1](18) 与 committer(19) 共享
-    //     udpRecv[2](20) 与 physicalExecutor(21) 共享
-    //     udpRecv[3](22) 独占
-    //   现在用 acquirePhysicalCore 一次性把物理核的两个逻辑核都占住。
-    for (int i = 0; i < 4; ++i) {
-        // [FIX-CORE] WSL2 vCPU 同质，无真实 SMT，acquirePhysicalCore
-        // 会白占兄弟核。改回 acquireExclusive（4 核）。
+    // ============================================================
+    // [A1] UDP_RECV 预留循环 4 → NET_UDP_LANES (= 8) + retsnd 预留
+    // 原委①：循环上限硬编码 4，扩容后 4 个新收包线程拿不到核
+    // (静默浮动，排水余量白扩) 。改按常量派生。
+    // 原委②：retsnd (重传请求线程) 的申请在启动序里排在 8 个处理
+    // 线程之后——16 槽装到它时已无核。500k 丢包场景它 90%+ CPU，
+    // 浮动会漂进发送域。按 [C4-3] 顺序即优先级原理先申请占进缓存
+    // (tag 与 retransmitSenderLoop 内部一致，启动时直接命中) 。
+    // ============================================================
+    for (int i = 0; i < NET_UDP_LANES; ++i) {
         CorePlanner::instance().acquireExclusive(
             CoreRole::UDP_RECV, "net-receiver-udp-" + std::to_string(i));
     }
-
+    CorePlanner::instance().acquireExclusive(
+        CoreRole::SENDER, "net-receiver-tcp-retrans");
     // ---------- 创建根协调器 ----------
     // ★ 修复：num_consumers_ 参数同时决定 slots_ 数组容量和 shard 数。
     //   传 MAX_CONSUMERS(2048) 会让 num_shards = min(2048, 8) = 8，
     //   启动 16 个 dispatcher/agent 线程，占满 CorePlanner 的 domain 内核心，
-    //   导致 udpRecvLoop 拿不到核（unbound）。
+    //   导致 UDPSwiftRXLane 拿不到核 (unbound) 。
     //   实际消费者数是 CONSUMER_COUNT(1)，传它即可。
     coordinator.reset(new RootCoordinator(CONSUMER_COUNT, &ring));
     coordinator->start_all();
@@ -282,13 +272,14 @@ int main() {
 
         // int bind_core = static_cast<int>(i % num_cores);
 
-        // bind_core = i % num_cores 会在 CONSUMER_COUNT=1 时绑到核 0（系统预留核）
+        // bind_core = i % num_cores 会在 CONSUMER_COUNT=1 时绑到核 0 (系统预留核) 
         broker.addSubscriber("Consumer-" + std::to_string(i), 
                              ring, 
                              rc->get_handler(),
                              *coordinator, 
                              i,
-                             -1, /*bind_core=*/
+                             /*bind_core=*/
+                             -1,
                              1000, 
                              -1);
     }
@@ -296,11 +287,17 @@ int main() {
     // ---------- 创建网络接收器 ----------
     {
 #if USE_UNICAST
-        net_receiver.reset(new NetReceiver(UNICAST_TARGET, MCAST_PORT,
-                                            UNICAST_TARGET, SENDER_TCP, ring));
+        net_receiver.reset(new NetReceiver(SENDER_HOST, 
+                                           MCAST_PORT,
+                                           SENDER_HOST, 
+                                           SENDER_TCP, 
+                                           ring));
 #else
-        net_receiver.reset(new NetReceiver(MCAST_GROUP, MCAST_PORT,
-                                            UNICAST_TARGET, SENDER_TCP, ring));
+        net_receiver.reset(new NetReceiver(MCAST_GROUP, 
+                                           MCAST_PORT,
+                                           SENDER_HOST, 
+                                           SENDER_TCP, 
+                                           ring));
 #endif
         // [LIFETIME] coord_ptr 的生命周期由清理顺序保证：
         //   net_receiver 必须先于 coordinator 销毁。
@@ -311,7 +308,7 @@ int main() {
             [coord_ptr, fm, &consumers]() { 
                 coord_ptr->notify_commit(); 
                 // [FIX-RB-SKIP] committer 推进水位 → consumer 越过跳过区间
-                // watermark = 推进后的 next_expected_seq_（其下全部已提交/跳过）
+                // watermark = 推进后的 next_expected_seq_ (其下全部已提交/跳过) 
                 if (!consumers.empty()) {
                     consumers.front()->reorder().markCommittedTo(fm->nextExpectedSeq());
                 }
@@ -323,7 +320,7 @@ int main() {
         // 期间 ring 里 ready=10,952,416 条已解码数据无法交付。
         // 跳过上报还会推动发送端 WAL min_read → floor 推进，
         // 让 [COMMITTER-SKIP-WAL] 分段跳正常运转。
-        // 原理：阈值 1000ms 与缺口探测 gapTriggerMs(200ms) 解耦（[F5-1]），
+        // 原理：阈值 1000ms 与缺口探测 gapTriggerMs(200ms) 解耦 ([F5-1]) ，
         // 探测/重传节奏不受影响。需要旧行为做 A/B 时改 false 重编。
         // ============================================================
         bool stall_skip = true;
@@ -335,7 +332,7 @@ int main() {
 
 #if !RX_VERIFY_CRC
         net_receiver->fecManager()->setVerifyCrc(false);
-        LOG_WARN("[RX-PERF] verify_crc=OFF（可信内网模式；要校验改 RX_VERIFY_CRC=1）");
+        LOG_WARN("[RX-PERF] verify_crc=OFF (可信内网模式；要校验改 RX_VERIFY_CRC=1) ");
 #endif
     }
 
@@ -448,7 +445,7 @@ int main() {
         // 上一次 diag 时的"拼包中止总数"，用于"只在变化时打印"。
         //   abort 与守恒是正交的：丢包链路上 abort 一直涨、但两条等式仍然成立，
         //   所以不能只在 !balanced() 时打，那样永远看不到它；
-        //   也不能每周期都打（100ms 一次 = 每秒 10 行）。
+        //   也不能每周期都打 (100ms 一次 = 每秒 10 行) 。
         //   稳态 0 则完全安静。
         //   diag 只在一个线程里跑，static 无需保护；subs 数量变了就重置。
         static std::vector<uint64_t> last_abort;
@@ -467,7 +464,7 @@ int main() {
                 : 0;
             if (dec_fail != 0) {
                 LOG_ERROR("  [OBS] %s 解码失败 %llu 条"
-                          "（守恒：收到 = ok + dead_letter + decode_fail + parse_fail）",
+                          " (守恒：收到 = ok + dead_letter + decode_fail + parse_fail) ",
                           sub->name().c_str(), (unsigned long long)dec_fail);
             }
             const uint64_t parse_fail = (idx < consumers.size())
@@ -475,7 +472,7 @@ int main() {
                 : 0;
             if (parse_fail != 0) {
                 LOG_ERROR("  [OBS] %s TLV 解析失败 %llu 条"
-                          "（守恒：收到 = ok + dead_letter + decode_fail + parse_fail）",
+                          " (守恒：收到 = ok + dead_letter + decode_fail + parse_fail) ",
                           sub->name().c_str(), (unsigned long long)parse_fail);
             }
 
@@ -490,8 +487,8 @@ int main() {
             const uint64_t ab_tot  = ab_hole + ab_bnd + ab_big + ab_unk + ab_drn;
             const bool     bal     = sub->reassemblyBalanced();
 
-            // 守恒不成立 → 每次必打（这是真错误）；
-            // 守恒成立但中止数变化 → 打一次（这是"发生了什么"，不是错误）。
+            // 守恒不成立 → 每次必打 (这是真错误) ；
+            // 守恒成立但中止数变化 → 打一次 (这是"发生了什么"，不是错误) 。
             if (!bal || ab_tot != last_abort[idx]) {
                 LOG_ERROR("  [OBS] %s 拼包 read=%llu opened=%llu done=%llu inMsg=%llu "
                           "illegal=%llu | abort 合计=%llu「HOLE=%llu BND=%llu BIG=%llu "
@@ -513,9 +510,9 @@ int main() {
             }
 
             // 进片对账：metrics_.fragments_read 与 reassembler.read_ 必须相等。
-            // [FIX-OBS] skip 后两口径必然分叉（差值 ≈ skipped 总量），属预期，
-            // 不再按 ERROR 误报；只有超出 skip 解释范围（+64 统计窗口抖动）
-            // 的分叉才是真异常（有人绕过 feed() 或只改了一边）。
+            // [FIX-OBS] skip 后两口径必然分叉 (差值 ≈ skipped 总量) ，属预期，
+            // 不再按 ERROR 误报；只有超出 skip 解释范围 (+64 统计窗口抖动) 
+            // 的分叉才是真异常 (有人绕过 feed() 或只改了一边) 。
             {
                 const uint64_t fed = sub->fragmentsFed();
                 const uint64_t rd  = sub->reassemblerStats();
@@ -527,7 +524,7 @@ int main() {
                         (uint64_t)(drift < 0 ? -drift : drift);
                     if (abs_drift > skipped_total + 64) {
                         LOG_ERROR(" [OBS] %s 进片计数异常分叉 metrics=%llu "
-                                 "reassembler=%llu skipped=%llu（超出 skip 解释范围）",
+                                 "reassembler=%llu skipped=%llu (超出 skip 解释范围) ",
                                  sub->name().c_str(),
                                  (unsigned long long)fed,
                                  (unsigned long long)rd,
@@ -561,7 +558,7 @@ int main() {
 
         // ---------- FEC 重传注入路径观测 ----------
         // injectRetransmittedPacket 的 6 个丢弃出口计数 + orphan 兜底两格。
-        // 判读：orph 涨必须被 saved 同步消化（[FIX-ORPHAN] 兜底写 ring），
+        // 判读：orph 涨必须被 saved 同步消化 ([FIX-ORPHAN] 兜底写 ring) ，
         // 稳态 orph 趨零；ready 是兜底上界，committer 依此做无块推进。
         // c 涨=块COMPLETE但committer不认；d 涨=receivedMask提前置位；
         // s 涨=水位错位；全不动+dead=0=接受但状态机无人收尾。
@@ -575,12 +572,12 @@ int main() {
                      (unsigned long long)rs.oob, (unsigned long long)rs.orphan,
                      (unsigned long long)rs.orphan_saved, (unsigned long long)rs.orphan_ready);
             // ============================================================
-            // [AUD-3] 完成触发来源（5s 快照）
+            // [AUD-3] 完成触发来源 (5s 快照) 
             // 原委：悬案 1 判决数据——块"凑齐"由谁触发：UDP 批路径
             // 还是重传注入路径。判读：注入路径长期为 0 而注入量很大
-            // = 注入永远补不完块（完成判断缺失），实锤悬案 1；
+            // = 注入永远补不完块 (完成判断缺失) ，实锤悬案 1；
             // 两者都涨且与 blocks_completed 同趋势 = 完成机制健康。
-            // 口径：两计数是"触发次数"不是"块数"（转 DECODING 也算一次），
+            // 口径：两计数是"触发次数"不是"块数" (转 DECODING 也算一次) ，
             // 与 diagSnapshot 的 blocks_completed 不做绝对对账，看趋势。
             // ============================================================
             LOG_INFO(" ── 完成触发 ── UDP批=%u 注入=%u",
@@ -626,13 +623,12 @@ int main() {
                          (unsigned long long)bp.frag_state_invalid,
                          (unsigned long long)bp.frag_state_conflict,
                          (unsigned long long)rd.holes);
-
                 // [OBS] 守恒：进来的 = 收下的 + 各类丢弃
-                LOG_INFO("  ── 入口守恒 ── total=%llu accepted=%llu %s",
-                         (unsigned long long)bp.total,
+                LOG_INFO(" ── 入口守恒 ── total=%llu accepted=%llu inflight=%lld %s",
+                         (unsigned long long)bp.total, 
                          (unsigned long long)bp.accepted,
-                         bp.balanced ? "OK"
-                                     : "*** 不成立：有一条没计数的丢弃路径 ***");
+                         (long long)bp.inflight,
+                         bp.balanced ? "OK" : "*** 不成立：有一条没计数的丢弃路径 ***");
             }
             if (rd.cur_begin != 0) {
                 LOG_INFO("  cur:  [%llu, %llu) got=%llu elapsed=%llums",
@@ -697,7 +693,7 @@ int main() {
         // 退出前记录日志
         auto stats = collect_stats();
         stats.dump();
-        LOG_INFO("=== 接收端退出（信号强制） ===");
+        LOG_INFO("=== 接收端退出 (信号强制)  ===");
         log_flush();          // ← 补这一行，把统计行刷进文件
         _exit(0);
     }

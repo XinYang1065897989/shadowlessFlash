@@ -19,7 +19,7 @@
 // ConsumerMetrics —— 消费者性能统计
 // ============================================================
 struct ConsumerMetrics {
-    std::atomic<uint64_t> fragments_read{0};     // [OBS] 进入拼包器的片数（原 delivered）
+    std::atomic<uint64_t> fragments_read{0};     // [OBS] 进入拼包器的片数 (原 delivered) 
     std::atomic<uint64_t> messages_delivered{0}; // [OBS] 真正交到业务的消息条数
     std::atomic<uint64_t> read_seq{0};
     std::atomic<size_t>   current_tier{0};
@@ -62,14 +62,14 @@ public:
         return metrics_.messages_delivered.load(std::memory_order_relaxed);   // [OBS] 消息条数
     }
 
-    // [OBS] 拼包守恒（到达守恒 && 消息守恒），由 diag 输出处调用
+    // [OBS] 拼包守恒 (到达守恒 && 消息守恒) ，由 diag 输出处调用
     inline bool reassemblyBalanced() const { return reassembler_.balanced(); }
 
     // [OBS] 进片总数：到达守恒等式左边，也是"feed 被调了多少次"
     inline uint64_t reassemblerStats() const { return reassembler_.fragmentsRead(); }
 
     // [OBS] 同一件事的另一个来源：consumeOne 里每喂一片 +1。
-    //   两个数必须相等；不等说明有片绕过了 feed()（或有人只改了一边）。
+    //   两个数必须相等；不等说明有片绕过了 feed() (或有人只改了一边) 。
     inline uint64_t fragmentsFed() const {
         return metrics_.fragments_read.load(std::memory_order_relaxed);
     }
@@ -80,11 +80,11 @@ public:
     inline uint64_t reassemblerIllegal()  const { return reassembler_.illegal(); }
     inline uint64_t reassemblerInMsg()    const { return reassembler_.inMessage() ? 1u : 0u; }
 
-    // [OBS] 中止分桶（五类修法完全不同，所以必须分开看）
+    // [OBS] 中止分桶 (五类修法完全不同，所以必须分开看) 
     //   HOLE  = seq 跳号   → 丢包 / ring 覆盖 / CONSUME_LAG_LIMIT
     //   BND   = 边界错     → 发送端分片逻辑或拼包器 nextSeq_ 维护
     //   BIG   = 单条超限   → 应用层 chunk 太大
-    //   UNK   = 恢复片打断 → FEC 恢复率 / 旁路状态（D 之后应为 0 或极小）
+    //   UNK   = 恢复片打断 → FEC 恢复率 / 旁路状态 (D 之后应为 0 或极小) 
     //   DRAIN = 停机收尾   → 正常停机也会有，看量级不看有无
     inline uint64_t abortHole()     const { return reassembler_.abortHole(); }
     inline uint64_t abortBoundary() const { return reassembler_.abortBoundary(); }

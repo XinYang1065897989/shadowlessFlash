@@ -14,7 +14,7 @@
 #include "PlatformUtil.h"
 
 // ============================================================
-// ★ 探针事件列表（只需在此维护）
+// ★ 探针事件列表 (只需在此维护) 
 // ============================================================
 // probe.h
 #define PROBE_EVENT_LIST \
@@ -64,7 +64,7 @@ enum ProbeType : uint32_t {
 };
 
 // ============================================================
-// 探针事件结构（32 字节，对齐 cache line）
+// 探针事件结构 (32 字节，对齐 cache line) 
 // ============================================================
 struct ProbeEvent {
     uint64_t seq;           // 关联序号或 watermark -> 8 字节
@@ -79,11 +79,11 @@ static_assert(sizeof(ProbeEvent) == 32, "ProbeEvent must be 32 bytes");
 // ↑ 32 字节对齐 cache line 的一半，两条事件一个 cache line。
 
 // ============================================================
-// 探针主类（单例）
+// 探针主类 (单例) 
 // ============================================================
 class Probe {
 public:
-    // 环形缓冲区大小：1,048,576 事件（约 32MB）
+    // 环形缓冲区大小：1,048,576 事件 (约 32MB) 
     static constexpr size_t RING_SIZE = 1 << 20;
 
     // 获取全局单例
@@ -92,7 +92,7 @@ public:
         return inst;
     }
 
-    // ---- 核心记录接口（内联，零开销） ----
+    // ---- 核心记录接口 (内联，零开销)  ----
     inline void record(uint32_t type, uint64_t seq, uint32_t extra = 0) {
         // ↑ inline：头文件内联，零开销。
         uint64_t idx = head_.fetch_add(1, std::memory_order_relaxed) & (RING_SIZE - 1);
@@ -106,14 +106,14 @@ public:
         // ↑ 写 seq。
         ev.timestamp_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-        // ↑ 写时间戳（微秒）。
+        // ↑ 写时间戳 (微秒) 。
         // ↑ steady_clock 单调。
         ev.type = type;
         // ↑ 写事件类型。
         ev.extra = extra;
         // ↑ 写附加信息。
         // [P0-6] thread_local 缓存：本系统所有线程经 CorePlanner 绑核，
-        // 运行期 cpu 不变；每条事件调一次 vDSO（~20ns）纯属浪费，
+        // 运行期 cpu 不变；每条事件调一次 vDSO (~20ns) 纯属浪费，
         // 1M msg/s 下约省 20ms/s 的纯开销。缓存于线程首次打点时求值一次。
         // 边界：未绑核且被迁移的线程，cpu_id 停留在首打点值——探针的
         // cpu_id 用于粗粒度"哪个核在打点"观测，此误差可接受；精确需求
@@ -169,7 +169,7 @@ public:
     // ---- 获取当前写入位置 ----
     uint64_t head() const { return head_.load(std::memory_order_acquire); }
 
-    // ---- 重置（用于测试） ----
+    // ---- 重置 (用于测试)  ----
     void reset() {
         head_.store(0, std::memory_order_relaxed);
         std::memset(ring_, 0, sizeof(ring_));
@@ -227,7 +227,7 @@ private:
         std::memset(ring_, 0, sizeof(ring_));
     }
 
-    // ★ 自动生成名称映射（X-MACRO）
+    // ★ 自动生成名称映射 (X-MACRO) 
     static const char* type_to_string(uint32_t type) {
         static const char* names[] = {
             #define X(name) #name,
@@ -242,7 +242,7 @@ private:
     ProbeEvent ring_[RING_SIZE];
 };
 
-// 便捷宏（用于快速记录）
+// 便捷宏 (用于快速记录) 
 #define PROBE_RECORD(type, seq, extra) Probe::instance().record(type, seq, extra)
 // ↑ 宏：调用 Probe 单例的 record 方法。
 // ↑ type：ProbeType 枚举，如 PROBE_BROKER_RESERVE_SEQ。
@@ -250,7 +250,7 @@ private:
 // ↑ extra：附加信息，如 len、队列大小、thread_id。
 
 // ============================================================
-// 探针采样控制（用于高频场景，如 PROBE_CONSUME）
+// 探针采样控制 (用于高频场景，如 PROBE_CONSUME) 
 // ============================================================
 class ProbeSampler {
 public:
@@ -274,9 +274,9 @@ private:
 // ============================================================
 // [RX-PERF ①] ThreadCounters —— 高频计数器 thread_local 聚合
 //   原委：pkt_total_/pkt_accepted_/write_count_ 被多个热路径线程
-//   逐包 fetch_add，同一 cacheline 在 N 核间乒乓（1M pps 下 ~1 核）。
-//   原理：每线程绑一个槽位做本地累加（uncontended RMW ~15 cycles），
-//   1Hz 快照时求和。超 64 线程共享末槽（仅退化为竞争，不出错）。
+//   逐包 fetch_add，同一 cacheline 在 N 核间乒乓 (1M pps 下 ~1 核) 。
+//   原理：每线程绑一个槽位做本地累加 (uncontended RMW ~15 cycles) ，
+//   1Hz 快照时求和。超 64 线程共享末槽 (仅退化为竞争，不出错) 。
 // ============================================================
 class ThreadCounters {
 public:
@@ -284,7 +284,7 @@ public:
     enum Id : int {
         TC_FEC_PKT_TOTAL = 0,   // onBatchReceived 进入闸口的包数
         TC_FEC_PKT_ACCEPTED,    // 通过全部校验入组的包数
-        TC_RING_WRITE,          // writeAt 落 ring 次数（含重传/恢复）
+        TC_RING_WRITE,          // writeAt 落 ring 次数 (含重传/恢复) 
         TC_ID_COUNT
     };
     static ThreadCounters& instance() {
@@ -328,9 +328,9 @@ private:
 };
 
 // ============================================================
-// [RX-LAT] LatHist —— log2 分桶直方图（1Hz 差分输出 p50/p90/p99/max）
-//   add(): 一次 relaxed RMW + 一次 CAS 取 max（低频采样用）。
-//   桶代表值 = 桶下界（2^b），粒度 ±2x，够定位毛刺用。
+// [RX-LAT] LatHist —— log2 分桶直方图 (1Hz 差分输出 p50/p90/p99/max) 
+//   add(): 一次 relaxed RMW + 一次 CAS 取 max (低频采样用) 。
+//   桶代表值 = 桶下界 (2^b) ，粒度 ±2x，够定位毛刺用。
 //   max_ 用 exchange(0) 取窗口最大值：并发下极小概率丢一个样本，可接受。
 // ============================================================
 class LatHist {
@@ -390,9 +390,9 @@ private:
 };
 
 enum LatHistId {
-    LAT_CONS_BACKLOG = 0,   // 消费者唤醒时的积压深度（条）
-    LAT_COMMIT_BATCH_US,    // committer 攒批到 flush 的时长（µs）
-    LAT_E2E_MS,             // Publisher.ts_ms → 业务回调（ms）
+    LAT_CONS_BACKLOG = 0,   // 消费者唤醒时的积压深度 (条) 
+    LAT_COMMIT_BATCH_US,    // committer 攒批到 flush 的时长 (µs) 
+    LAT_E2E_MS,             // Publisher.ts_ms → 业务回调 (ms) 
     LAT_WRITER_COMMIT_US,   // 发送端 publishChain 提交批
     LAT_ID_COUNT
 };

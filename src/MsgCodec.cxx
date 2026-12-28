@@ -1,12 +1,10 @@
 // MsgCodec.cxx
+#include "Logger.h"
 #include "MsgCodec.h"
 
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
-
-#include "Logger.h"
 
 #if !ZSTD_ENABLE
 // ============================================================
@@ -28,23 +26,18 @@ void MsgCodec::reportConfig() {
     static std::atomic<bool> done{false};
     if (done.exchange(true)) return;
 
-    const char* e   = std::getenv("CODEC_COMPRESS");
-    const bool  req = (e != nullptr && e[0] == '1');
+    const bool req = resolveCompress();
 
     if (req) {
-        LOG_WARN("[CODEC] 已忽略 CODEC_COMPRESS=1：本二进制编译时 ZSTD_ENABLE=0，"
-                 "未包含压缩/解压功能。压缩能力需要先打开编解码（ZSTD_ENABLE=1）并重新编译。");
+        LOG_WARN("[CODEC] 编译期 CODEC_COMPRESS_DEFAULT=1 但 ZSTD_ENABLE=0，已忽略：本二进制编译时 ZSTD_ENABLE=0，"
+                 "未包含压缩/解压功能。压缩能力需要先打开编解码 (ZSTD_ENABLE=1) 并重新编译。");
     } else {
         LOG_INFO("[CODEC] ZSTD_ENABLE=0：编解码与压缩均未启用，"
                  "线格式与改造前完全一致");
     }
 }
 
-bool MsgCodec::resolveCompress() {
-    const char* e = std::getenv("CODEC_COMPRESS");
-    if (e) return (e[0] == '1');
-    return (CODEC_COMPRESS_DEFAULT != 0);
-}
+bool MsgCodec::resolveCompress() { return (CODEC_COMPRESS_DEFAULT != 0); }   // 编译期，-DCODEC_COMPRESS_DEFAULT=0/1
 
 #else
 // ============================================================
@@ -62,14 +55,13 @@ MsgCodec::~MsgCodec() {
 bool MsgCodec::init(const char* dictPath, uint32_t expectDictId, int level) {
     level_ = level;
 
-    // ---- 运行期压缩开关：环境变量 > 编译期默认值（不设就走默认 1）----
+    // ---- 运行期压缩开关：环境变量 > 编译期默认值 (不设就走默认 1) ----
     compress_ = resolveCompress();
-
     // ---- 字典文件：编译期默认值 -> 启动目录下的约定文件 -> 无字典 ----
     //   最小测试条件：不设环境变量、不改配置，把字典包解到二进制所在目录即可。
     //   文件名按编译期序列化开关自动挑，因为压缩的输入字节不一样：
-    //     SERIALIZE_ENABLE=0 -> zstd.dict      （压缩 256B 裸 payload）
-    //     SERIALIZE_ENABLE=1 -> zstd-tlv.dict  （压缩 TLV 编码后的字节）
+    //     SERIALIZE_ENABLE=0 -> zstd.dict       (压缩 256B 裸 payload) 
+    //     SERIALIZE_ENABLE=1 -> zstd-tlv.dict   (压缩 TLV 编码后的字节) 
     //   挑错文件的后果只是压缩率低几个百分点，不会解不开。
     //   dictID 不写死：用文件自身携带的 ID，两端放同一份文件就天然一致。
     //   文件缺失不报错，退回无字典模式——少一个启动失败点。
@@ -86,7 +78,7 @@ bool MsgCodec::init(const char* dictPath, uint32_t expectDictId, int level) {
         } else if (std::ifstream(kFallback, std::ios::binary).good()) {
             dictPath = kFallback;
             LOG_WARN("[CODEC] 没找到 %s，改用 %s；它与 SERIALIZE_ENABLE=%d 不匹配，"
-                     "压缩率会低几个百分点（功能不受影响）",
+                     "压缩率会低几个百分点 (功能不受影响) ",
                      kPreferred, kFallback, (int)SERIALIZE_ENABLE);
         }
     }
@@ -106,7 +98,7 @@ bool MsgCodec::init(const char* dictPath, uint32_t expectDictId, int level) {
         }
         inited_ = true;
         LOG_WARN("[CODEC] 无字典模式 compress=%d：把 zstd.dict / zstd-tlv.dict 放到"
-                 "启动目录即可启用字典（不影响功能，压缩率约再降 10%%）",
+                 "启动目录即可启用字典 (不影响功能，压缩率约再降 10%%) ",
                  (int)compress_);
         return true;
     }
@@ -154,14 +146,12 @@ void MsgCodec::reportConfig() {
     static std::atomic<bool> done{false};
     if (done.exchange(true)) return;
 
-    const char* e = std::getenv("CODEC_COMPRESS");
-    const bool  on = resolveCompress();
+    const bool on = resolveCompress();
 
-    LOG_INFO("[CODEC] ZSTD_ENABLE=1，compress=%d（来源=%s）%s",
-             (int)on, e ? "环境变量" : "编译期默认值",
-             on ? "" : "；如需压缩请设 CODEC_COMPRESS=1");
+    LOG_INFO("[CODEC] ZSTD_ENABLE=1，compress=%d (来源=%s) %s",
+             (int)on, "编译期默认值",
+             on ? "" : "；如需压缩请以 -DCODEC_COMPRESS_DEFAULT=1 重编");
 }
-
 // ------------------------------------------------------------
 //  帧头探测：唯一的"这是不是压缩帧"判据
 //  ★ 不加任何标记字节，靠 zstd 自己的帧头结构判断
@@ -173,7 +163,7 @@ bool MsgCodec::probeFrame(const uint8_t* p, size_t n,
     ZSTD_frameHeader fh;
     std::memset(&fh, 0, sizeof fh);
     const size_t r = ZSTD_getFrameHeader(&fh, p, n);
-    // r > 0：帧头不完整（消息被截断）；有错误码：不是帧。
+    // r > 0：帧头不完整 (消息被截断) ；有错误码：不是帧。
     // 两者都按"非帧"处理——依赖上游 CRC 保证完整性，这里不做二次猜测。
     if (ZSTD_isError(r) || r != 0) return false;  // != 0 表示不是合法帧头
     if (fh.frameType != ZSTD_frame) return false; // skippable frame 不认
@@ -200,7 +190,7 @@ bool MsgCodec::pack(const void* in, size_t n, std::vector<uint8_t>& out) {
         return false;
     }
 
-    // ---- 运行期关闭压缩：原样拷贝（接收端会判定"非帧"）----
+    // ---- 运行期关闭压缩：原样拷贝 (接收端会判定"非帧") ----
     if (!compress_) {
         out.assign(static_cast<const uint8_t*>(in),
                    static_cast<const uint8_t*>(in) + n);
@@ -221,7 +211,7 @@ bool MsgCodec::pack(const void* in, size_t n, std::vector<uint8_t>& out) {
         return false;
     }
 
-    // ---- 压不动：发原文（接收端天然识别为非帧）----
+    // ---- 压不动：发原文 (接收端天然识别为非帧) ----
     if (c >= n) {
         out.assign(static_cast<const uint8_t*>(in),
                    static_cast<const uint8_t*>(in) + n);
@@ -255,7 +245,7 @@ bool MsgCodec::unpack(const void* in, size_t n,
     if (dictId != 0 && (ddict_ == nullptr || dictId != dict_id_)) {
         const uint64_t c = decode_fail_.fetch_add(1, std::memory_order_relaxed);
         if (c < 3) {                      // 字典错配是配置问题，前 3 次足够定位
-            LOG_ERROR("[CODEC] 帧要求 dictID=%u，本节点 dictID=%u（缺失或版本不符）",
+            LOG_ERROR("[CODEC] 帧要求 dictID=%u，本节点 dictID=%u (缺失或版本不符) ",
                       (unsigned)dictId, (unsigned)dict_id_);
         }
         return false;
@@ -271,7 +261,7 @@ bool MsgCodec::unpack(const void* in, size_t n,
     if (ZSTD_isError(r) || r != (size_t)fcs) {
         const uint64_t c = decode_fail_.fetch_add(1, std::memory_order_relaxed);
         if (c < 3) {
-            LOG_ERROR("[CODEC] 解压失败：%s（声明=%llu 实际=%zu 输入=%zu）",
+            LOG_ERROR("[CODEC] 解压失败：%s (声明=%llu 实际=%zu 输入=%zu) ",
                       ZSTD_isError(r) ? ZSTD_getErrorName(r) : "长度不符",
                       (unsigned long long)fcs, r, n);
         }

@@ -23,7 +23,7 @@
 #include <sstream>
 #include <iomanip>
 #include <cstring>
-#include <cctype>      // isalnum（parse_class_name 使用）
+#include <cctype>      // isalnum (parse_class_name 使用) 
 #include <unordered_map>
 #include <functional>     // std::hash
 #include <utility>        // std::forward
@@ -75,7 +75,7 @@ inline const char* level_to_str(LogLevel lvl) {
 // ============================================================================
 struct LogMsg {
     LogLevel level;
-    std::string module;          // 最终使用的模块名（由后台填充）
+    std::string module;          // 最终使用的模块名 (由后台填充) 
     std::string filename;        // __FILE__
     int line;                    // __LINE__
     std::string func;            // __func__
@@ -262,7 +262,7 @@ public:
             if (queue_.size() >= MAX_QUEUE_SIZE) {
                 // [P0-4] 丢弃+计数，不再降级同步：队列堆积发生在日志风暴/
                 // 后台卡顿时，降级同步会把 format+写盘+fflush 的代价压到
-                // 调用线程（常为 consumer/publishChain）头上。日志可丢，时序不可丢。
+                // 调用线程 (常为 consumer/publishChain) 头上。日志可丢，时序不可丢。
                 dropped_by_overflow_.fetch_add(1, std::memory_order_relaxed);
             } else {
                 queue_.push_back(std::move(msg));
@@ -307,7 +307,7 @@ public:
                       const char* fmt, Args&&... args)
     {
         // ★ P0-3: 同上；节流判断在 level_allowed_fast 之后，
-        //   顺序：全局阈值 → 模块阈值 → 节流（越便宜越先）
+        //   顺序：全局阈值 → 模块阈值 → 节流 (越便宜越先) 
         if (!level_allowed_fast(lvl, loc_key, file, func_sig)) return;
         log_impl(loc_key, file, line, func, func_sig,
                  lvl, throttle_ms, fmt,
@@ -338,7 +338,7 @@ private:
                 rotate();
             }
             fprintf(fp_, "%s\n", line.c_str());
-            // fflush(fp_);  // ← 删除这一行（flush 职责交给 flush() 调用方）
+            // fflush(fp_);  // ← 删除这一行 (flush 职责交给 flush() 调用方) 
         }
 
         void flush() {
@@ -391,8 +391,8 @@ private:
 
     // ---------- 解析类名 ----------
     // [MODIFIED] P2-10: 旧实现用"第一个空格"作起点，对参数含 std:: 类型的
-    //   签名会解析出错误的类名（如把 NetSender::NetSender(const std::string&)
-    //   解析成 "std"）。新实现以参数列表的 '(' 为锚点，往前扫标识符和 '::'。
+    //   签名会解析出错误的类名 (如把 NetSender::NetSender(const std::string&)
+    //   解析成 "std") 。新实现以参数列表的 '(' 为锚点，往前扫标识符和 '::'。
     //   operator() 特例：第一个 '(' 属于 operator，需要跳过到下一个 '('。
     static std::string parse_class_name(const char* sig) {
         const char* paren = strchr(sig, '(');
@@ -550,8 +550,8 @@ private:
 
     // ---------- 核心过滤和格式化 ----------
     void process_msg(LogMsg& msg) {
-        // [P0-3b] 深度防御：仅拦硬下限以下（TRACE）。原"全局硬性下限"已
-        // 上移到 level_allowed_fast（编译期）+ set_level* 钳制（入口），
+        // [P0-3b] 深度防御：仅拦硬下限以下 (TRACE) 。原"全局硬性下限"已
+        // 上移到 level_allowed_fast (编译期) + set_level* 钳制 (入口) ，
         // 此处不再用 default_level_ 拦截，否则模块独立等级失效。
         if (static_cast<int>(msg.level) < static_cast<int>(HARD_FLOOR)) {
             return;
@@ -568,8 +568,8 @@ private:
             module_name = get_short_filename(msg.filename);
         }
 
-        // 3. 查找模块级别（模块配置优先；未配置回退 default_level_，
-        //    与 lookup_module_threshold 的语义一致）
+        // 3. 查找模块级别 (模块配置优先；未配置回退 default_level_，
+        //    与 lookup_module_threshold 的语义一致) 
         LogLevel module_level;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -597,7 +597,7 @@ private:
 
         // 6. 格式化并写入
         msg.payload = format(msg);
-        // [P0-4] 队列溢出丢弃数随下一条放行日志带出（与节流 [dropped N] 同风格）
+        // [P0-4] 队列溢出丢弃数随下一条放行日志带出 (与节流 [dropped N] 同风格) 
         uint64_t q_dropped = dropped_by_overflow_.exchange(0, std::memory_order_relaxed);
         if (q_dropped > 0) {
             char qsuf[48];
@@ -609,11 +609,11 @@ private:
 
     // ========================================================================
     // ★ P0-3: 快速预过滤
-    //   全局阈值（atomic）无锁直读 → 模块阈值走 thread_local 缓存
+    //   全局阈值 (atomic) 无锁直读 → 模块阈值走 thread_local 缓存
     //   level_epoch_ 用于 set_level* 后使缓存失效
     //
     //   热路径成本：1 次 atomic load + 1 次 thread_local 数组读 + 1 次整型比较
-    //   约 5~10ns，对比原路径 ~300~500ns（构造 LogMsg + 2 次 string + snprintf + 入队）
+    //   约 5~10ns，对比原路径 ~300~500ns (构造 LogMsg + 2 次 string + snprintf + 入队) 
     // ========================================================================
     static constexpr size_t LOC_CACHE_SIZE = 1024;
 
@@ -668,9 +668,9 @@ private:
                                    uint64_t loc_key, 
                                    const char* file, 
                                    const char* func_sig) {
-        // 0. [P0-3b] 编译期硬下限（保险丝）：constexpr 比较，编译器直接折叠，
+        // 0. [P0-3b] 编译期硬下限 (保险丝) ：constexpr 比较，编译器直接折叠，
         //    热路径零成本。注意这里不再是 default_level_ —— 已配置模块可以
-        //    低于全局默认（排障），但不能低于 HARD_FLOOR。
+        //    低于全局默认 (排障) ，但不能低于 HARD_FLOOR。
         if (static_cast<int>(lvl) < static_cast<int>(HARD_FLOOR)) return false;
 
         // 1. thread_local 缓存
@@ -681,7 +681,7 @@ private:
             return static_cast<int>(lvl) >= static_cast<int>(e.threshold);
         }
 
-        // 2. 慢路径：解析 + 查表（模块配置优先；未配置回退 default_level_）
+        // 2. 慢路径：解析 + 查表 (模块配置优先；未配置回退 default_level_) 
         LogLevel thr = lookup_module_threshold(file, func_sig);
         e.key = loc_key;
         e.epoch = cur_epoch;
@@ -704,8 +704,8 @@ private:
                 queue_.pop_front();
             }
             process_msg(msg);
-            // [P0-4] 批量刷盘：队列瞬时清空时刷一次（简单口径；
-            // 若需更精细可加 since_flush 计数，每 256 条强制一次）
+            // [P0-4] 批量刷盘：队列瞬时清空时刷一次 (简单口径；
+            // 若需更精细可加 since_flush 计数，每 256 条强制一次) 
             // [P0-4] 批量刷盘：判空后出锁再刷，避免磁盘 IO 期间阻塞生产者入队
             {
                 bool empty;
@@ -737,17 +737,17 @@ private:
     bool async_mode_ = true;
     bool console_enabled_ = true;
 
-    // [MODIFIED] 去掉 mutable：所有访问 mu_ 的方法（init / set_level /
-    //   set_levels / set_default_level / flush / write_sync / process_msg）
+    // [MODIFIED] 去掉 mutable：所有访问 mu_ 的方法 (init / set_level /
+    //   set_levels / set_default_level / flush / write_sync / process_msg) 
     //   均非 const，mutable 是历史遗留。
     std::mutex mu_;
     // [P0-3b] 硬性下限与默认值职责分离：
-    //   HARD_FLOOR     : 保险丝（编译期常量）。任何配置不得输出低于它的日志。
-    //                    定为 DEBUG —— INFO 永远可见（生产基调），DEBUG 允许
-    //                    单模块排障打开，TRACE 永久禁用（1M msg/s 下无存在价值）。
+    //   HARD_FLOOR     : 保险丝 (编译期常量) 。任何配置不得输出低于它的日志。
+    //                    定为 DEBUG —— INFO 永远可见 (生产基调) ，DEBUG 允许
+    //                    单模块排障打开，TRACE 永久禁用 (1M msg/s 下无存在价值) 。
     //   default_level_ : 仅作为"模块未配置时的默认值"，不再是硬性下限。
     // 两职责解耦后：排障单模块开 DEBUG 无需动全局；全局误配 TRACE 也会被
-    // HARD_FLOOR 兜底（TRACE < DEBUG 被硬拦）。
+    // HARD_FLOOR 兜底 (TRACE < DEBUG 被硬拦) 。
     static constexpr LogLevel HARD_FLOOR = LogLevel::DEBUG;
     std::atomic<LogLevel> default_level_{LogLevel::INFO};
 
@@ -856,12 +856,12 @@ inline void log_flush() {
 int main() {
     log_init(true, "logs/app.log", 5*1024*1024, 3, true);
 
-    // [P0-3b] 语义说明（职责分离后）：
-    //   default_level_ = 未配置模块的默认级别（不再是硬性下限）
+    // [P0-3b] 语义说明 (职责分离后) ：
+    //   default_level_ = 未配置模块的默认级别 (不再是硬性下限) 
     //   HARD_FLOOR(DEBUG) = 编译期保险丝，任何配置不能输出 TRACE
     log_set_default_level(LogLevel::INFO);
 
-    // 已配置模块拥有独立等级，可低于全局默认（单模块精准排障）
+    // 已配置模块拥有独立等级，可低于全局默认 (单模块精准排障) 
     log_set_levels({
         {"ShardContext", LogLevel::DEBUG},  // 生效：排障时单模块开 DEBUG
         {"NetSender",    LogLevel::WARN},   // 生效：比全局默认更收敛
@@ -870,6 +870,6 @@ int main() {
     // 排障流程：
     //   1. 保持全局 INFO，只把怀疑模块调到 DEBUG —— 其他模块不受影响
     //   2. 排查完 set_level 调回 INFO
-    //   3. TRACE 任何情况下都打不出来（被 HARD_FLOOR 硬拦）
+    //   3. TRACE 任何情况下都打不出来 (被 HARD_FLOOR 硬拦) 
     return 0;
 } */

@@ -18,9 +18,9 @@ template <typename T, size_t Capacity = 8192>
 class MPSCQueue {
     // 队列容量必须是2次幂
     // 在底层, 要把逻辑上的第 pos 个元素放进大小为 Capacity 的数组, 通常需要计算 pos % Capacity.
-    // 在高频网络编程中, 取模指令（div）在 CPU 层面是非常昂贵的.
-    // 如果 Capacity 是 2 的幂（比如 8）, 取模运算就可以优化为位与运算：pos & (Capacity - 1).
-    // 比如容量是 8（二进制 1000）, 减 1 就是 0111.
+    // 在高频网络编程中, 取模指令 (div) 在 CPU 层面是非常昂贵的.
+    // 如果 Capacity 是 2 的幂 (比如 8) , 取模运算就可以优化为位与运算：pos & (Capacity - 1).
+    // 比如容量是 8 (二进制 1000) , 减 1 就是 0111.
     // 任何数字 & 0111, 就等价于对 8 取模.
     // 这是一种极致的底层性能优化.
     static_assert((Capacity & (Capacity - 1)) == 0,
@@ -195,6 +195,33 @@ public:
     inline bool empty() const {
         return tail_.load(std::memory_order_relaxed)
              == head_.load(std::memory_order_acquire);
+    }
+    // ============================================================
+    // [SPSC-BATCH] 批量接口：一次发布/推进一次索引，head/tail 缓存行乒乓 ÷N。
+    // pushBatch：返回实际入队条数 (容量不足时部分入队，调用方对剩余部分自旋重试) ；
+    //           单生产者语义不变，tail 一次 release 覆盖前面所有槽位写。
+    // popBatch：返回实际出队条数 (0 = 空) ；单消费者语义不变，tail 一次 acquire。
+    // 索引单调不回绕，与 push/pop 同款 "t - h" 容量判据。
+    // ============================================================
+    int pushBatch(const T* items, int n) {
+        size_t t = tail_.load(std::memory_order_relaxed);
+        size_t h = head_.load(std::memory_order_acquire);
+        int space = static_cast<int>(Capacity - (t - h));
+        const int m = (n < space) ? n : space;
+        if (m <= 0) return 0;
+        for (int i = 0; i < m; ++i) buffer_[(t + i) & (Capacity - 1)] = items[i];
+        tail_.store(t + m, std::memory_order_release);
+        return m;
+    }
+    int popBatch(T* out, int max_n) {
+        size_t h = head_.load(std::memory_order_relaxed);
+        size_t t = tail_.load(std::memory_order_acquire);
+        int avail = static_cast<int>(t - h);
+        const int m = (max_n < avail) ? max_n : avail;
+        if (m <= 0) return 0;
+        for (int i = 0; i < m; ++i) out[i] = std::move(buffer_[(h + i) & (Capacity - 1)]);
+        head_.store(h + m, std::memory_order_release);
+        return m;
     }
 
 private:

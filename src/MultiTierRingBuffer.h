@@ -25,39 +25,39 @@ struct Slot {
 // [RC-1] 读游标服务类型定义
 //
 // 原委：ring 的"槽位章校验 / 空洞 / 整圈覆盖 / 已放弃区间"决策，
-// 此前在 DataFetcher::run（[F3-2]）与 AdaptiveSubscriber::consumeOne
-// （[F3-1] + [FIX-DELIVER]）各手抄一份，且已经漂移——DataFetcher
+// 此前在 DataFetcher::run ([F3-2]) 与 AdaptiveSubscriber::consumeOne
+//  ([F3-1] + [FIX-DELIVER]) 各手抄一份，且已经漂移——DataFetcher
 // 的注释仍在讲"publishChain 不回填 ring"的上一代故事，而
-// broker.cxx enqueue_hole 早已回填（[DC-3b] 下游快路径不变式
-// 恰恰依赖回填）。一份语义、两处实现，注释漂移不是风险是既成事实。
+// broker.cxx enqueue_hole 早已回填 ([DC-3b] 下游快路径不变式
+// 恰恰依赖回填) 。一份语义、两处实现，注释漂移不是风险是既成事实。
 //
-// 原理：决策收编进 ring 本尊，调用方只处理副作用（计数/镜像/日志/
-// 重采样水位）。语义差异用 mode 显式选择，不搞布尔组合：
-//   FORWARD_HOLES（DataFetcher 用）：len==0 的回填空洞也算 DATA——
-//     空洞必须以 len=0 片继续向 NetSender 传播，接收端 FEC 攒块与
-//     块计数依赖它（[P2] 空洞语义端到端贯通）。
-//   SKIP_HOLES（AdaptiveSubscriber 用）：len==0 不算数据；且启用
-//     "已放弃区间"判断——提交水位（committedWatermark，由
-//     commitBatch 唯一驱动）越过 cursor ⇒ 上游已明确放弃这段数据
-//     （SKIP-WAL/markEmpty、死块占位 F7-1、orphan 兜底提交的槽位
+// 原理：决策收编进 ring 本尊，调用方只处理副作用 (计数/镜像/日志/
+// 重采样水位) 。语义差异用 mode 显式选择，不搞布尔组合：
+// FORWARD_HOLES (DataFetcher 用)：len==0 的回填空洞
+// 也作为 DATA 交付——发送端据此触发 [HOLE-HEAL]（从 WAL 取回原文）；
+// WAL 未命中才跳过，由 [B-3] 切块、接收端缺口事件补。
+//   SKIP_HOLES (AdaptiveSubscriber 用) ：len==0 不算数据；且启用
+//     "已放弃区间"判断——提交水位 (committedWatermark，由
+//     commitBatch 唯一驱动) 越过 cursor ⇒ 上游已明确放弃这段数据
+//      (SKIP-WAL/markEmpty、死块占位 F7-1、orphan 兜底提交的槽位
 //     形态都是 slot.seq==cursor 且 len==0，只有水位能区分"已放弃"
-//     还是"还没写"）。消费者同步越过，绝不原地等待——[FIX-DELIVER]
+//     还是"还没写") 。消费者同步越过，绝不原地等待——[FIX-DELIVER]
 //     P0 那次 delivered 冻结在 200 万条的事故不会重演。
 // ============================================================
 enum class RingReadMode : uint8_t {
-    FORWARD_HOLES,   // 空洞作为数据交付（发送端：向下游传播 len=0 片）
-    SKIP_HOLES       // 空洞跳过 + 已放弃区间判断（接收端消费者）
+    FORWARD_HOLES,   // 空洞作为数据交付 (发送端：向下游传播 len=0 片) 
+    SKIP_HOLES       // 空洞跳过 + 已放弃区间判断 (接收端消费者) 
 };
 
 enum class RingReadStatus : uint8_t {
     DATA,            // view 有效，cursor 已 +1
     JUMP_WRAPPED,    // 整圈覆盖：跳到新一圈起点，调用方必须重采样水位
-    JUMP_ABANDONED,  // 已放弃区间：跳到提交水位（仅 SKIP_HOLES 可达）
+    JUMP_ABANDONED,  // 已放弃区间：跳到提交水位 (仅 SKIP_HOLES 可达) 
     SKIP             // 空洞：丢 1 条，cursor 已 +1
 };
 
 struct RingSlotView {
-    uint64_t    seq;        // 本条 seq（即推进前的 cursor）
+    uint64_t    seq;        // 本条 seq (即推进前的 cursor) 
     const uint8_t* payload; // 指向 ring 槽位内部——零拷贝视图
     uint32_t    len;
     uint8_t     fragState;
@@ -81,8 +81,8 @@ private:
     alignas(64) std::atomic<uint64_t> write_seq_;   // 提交水位 (消费者可见)
     alignas(64) std::atomic<uint64_t> alloc_seq_;   // 分配指针 (消费者不可见)
     // private 区，alloc_seq_ 之后：
-    // [BP-3] alignas(64) 防伪共享（每秒百万次级热点，与
-    // write_seq_/alloc_seq_ 各占一线，理由同 [P1-2a]）
+    // [BP-3] alignas(64) 防伪共享 (每秒百万次级热点，与
+    // write_seq_/alloc_seq_ 各占一线，理由同 [P1-2a]) 
     alignas(64) std::atomic<uint64_t> read_progress_{0};
 
 public:
@@ -125,7 +125,6 @@ public:
     static inline size_t selectTier(uint64_t lag) {
         return TierPolicy::select_tier(lag);
     }
-
     // ---------- 生产者接口 ----------
     // // 能用, 但实现逻辑和 reserveSeqN 相同, 以简短语义替代
     // // ---------- 多生产者序号预留(分配)接口 ----------
@@ -154,9 +153,7 @@ public:
     //         }
     //     }
     // }
-
     inline uint64_t reserveSeq() { return reserveSeqN(1); }
-
     // [FRAG-A] 一次 CAS 预留 n 个连续 seq。
     //   为什么必须有它：分片的正确性前提是"seq 连续 ⇒ 同一条消息"。
     //   若逐个 reserveSeq()，4 个 Publisher 的片会交错，这条不变式立刻破产
@@ -195,7 +192,6 @@ public:
             }
         }
     }
-
     // 写入指定 seq 的槽位 (不推进水位) 
     inline bool writeAtSafe(uint64_t seq, 
                             const void* data, 
@@ -228,7 +224,6 @@ public:
         // 不等说明槽位已被下一圈覆盖
         return true;
     }
-
     // ============================================================
     // ★ FIX: markEmpty —— FEC committer 跳过某段 seq 时调用
     //
@@ -247,18 +242,36 @@ public:
         s.fragState = FRAG_UNKNOWN;
         s.seq = seq;   // 最后写 seq 作为就绪标志
     }
-
+    // ============================================================
+    // [MARKEMPTY-LAP] 只清"空置"槽位——带圈检查的 markEmpty
+    // 原委：markEmpty 无条件写 len=0/seq=seq。接收端 committer 停滞 ≥ 容量/速率
+    // 后环已整圈覆盖，被标区间的槽位装的是最新一圈的真数据 (发送端无背压、
+    // 接收端 writeAt 无条件覆盖) 。F5-2 触发 ⇔ 头部领先 ≥2 圈，每次必然命中；
+    // F5-4/死块 finalize/onHoleSeq 同理。损失 ≈ 跳过宽度 (上界 1M 条) 。
+    // 原理：消费者游标 ≤ floor；槽位 seq < floor 的内容要么从未写、要么是早已
+    // 消费的上一圈残骸——只有这些可以清。slot.seq ≥ floor 的槽装着游标可达的
+    // 真数据 (本 seq / 跳过区间内其它圈 / 更新的圈) ，一律保留，消费者按既有
+    // SKIP_HOLES 语义自行裁决 (len==0 → JUMP_ABANDONED 精确落点) 。
+    // 返回 true=已清；false=保留。与 writeAt 的 µs 级竞争窗口仅在环已打圈、
+    // 同索引碰撞时存在，与 onHoleSeq 原注释承认的窗口同级。
+    // ============================================================
+    inline bool markEmptyIfVacant(uint64_t seq, uint64_t floor) {
+        Slot& s = slots_[seq & (MAX_CAP - 1)];
+        if (s.seq >= floor) return false;
+        s.len = 0;
+        s.fragState = FRAG_UNKNOWN;
+        s.seq = seq;
+        return true;
+    }
     // ---------- 消费者接口 ----------
     // 不使用返回 const, 返回的是数值, 外部调用者拿不到引用, 无法修改
     inline uint64_t writeSeq() const { return write_seq_.load(std::memory_order_acquire); }
-
     // 函数返回 const 管调用方不能通过引用改内部状态
     // 函数尾置 const 管函数体内给成员赋值、调用非 const 成员直接报错
     // [只读] 获取指定 seq 的槽位 (零拷贝访问)
     inline const Slot& slotAt(uint64_t seq) const {
         return slots_[seq & (MAX_CAP - 1)];
     }
-
     // [P1] 回填空洞专用 (Broker::publishChain 的 enqueue_hole 使用)
     // 写序与 writeAtSafe 一致：先 len/fragState，最后写 seq 作为就绪标志。
     // 之所以不直接用 writeAtSafe, 是因为它会把 payload 也 memcpy 一遍
@@ -267,7 +280,6 @@ public:
     inline Slot& slotAtMut(uint64_t seq) {
         return slots_[seq & (MAX_CAP - 1)];
     }
-
     // ============================================================
     // commitBatch —— CAS 循环推进水位
     //   返回值：
@@ -304,7 +316,6 @@ public:
             }
         }
     }
-
     // ---------- FEC 专用接口 ----------
     // 单次写入 (不推进水位) ，用于 FEC 收包阶段
     // [B-2] 与 writeAtSafe 对齐：收 fragState、尾部补零。
@@ -324,38 +335,35 @@ public:
         // seq 赋值代表数据就绪, 理应放在最后
         s.seq = seq;
     }
-
     // 直接获取 payload 指针 (零拷贝访问) 
     inline uint8_t* getPayloadPtr(uint64_t seq) { return slots_[seq & (MAX_CAP - 1)].payload; }
 
     inline const uint8_t* getPayloadPtr(uint64_t seq) const { return slots_[seq & (MAX_CAP - 1)].payload; }
-
     // 当前提交水位 (committer 已推 next_expected_seq_ 之后的位置) 。
     // [FIX-DELIVER] 供订阅者越过已提交空洞用。
     inline uint64_t committedWatermark() const { return write_seq_.load(std::memory_order_acquire); }
-
     // ============================================================
-    // [RC-1] 读游标服务——单步决策（hot path，header 内联）
+    // [RC-1] 读游标服务——单步决策 (hot path，header 内联) 
     //
-    // 契约（调用方必读）：
+    // 契约 (调用方必读) ：
     //  * 入参 cursor 是"下一条该读的 seq"；返回时已被服务推进：
     //    DATA/SKIP 为 +1，JUMP_* 为跳跃目标。调用方不得再自行 +1。
     //  * DATA 时 view 有效，view.seq 即消费的 seq。view.payload 指向
     //    ring 槽位内部：零拷贝视图，调用方必须"读完即用"——槽位
-    //    稳定性由 CONSUME_LAG_LIMIT 背压保证（与手抄版完全一致，
-    //    未引入新约束；发送端另有 I-WAL 余量，见 broker.h [DC-2]）。
-    //  * lost：本次决策对应的丢失条数（DATA=0，SKIP=1，JUMP=跨度），
+    //    稳定性由 CONSUME_LAG_LIMIT 背压保证 (与手抄版完全一致，
+    //    未引入新约束；发送端另有 I-WAL 余量，见 broker.h [DC-2]) 。
+    //  * lost：本次决策对应的丢失条数 (DATA=0，SKIP=1，JUMP=跨度) ，
     //    调用方自行入账。
     //  * JUMP 后调用方必须重新采样 writeSeq——旧水位已过期。这是
     //    原 [F3-2] 就有的纪律，原样保留。
     //
-    // [B-9] 结构化保留：slot.seq 只读一次（slot_seq），全函数用同一
+    // [B-9] 结构化保留：slot.seq 只读一次 (slot_seq) ，全函数用同一
     // 瞬间快照决策——手抄版"if 读一次、slotSeq 再读一次，两次之间
     // 写者若把槽改成 seq+MAX_CAP，会走整圈覆盖跳 1M 而不是 1 条"
     // 的竞态，在这里从"纪律"变成"结构"。
     // ============================================================
     inline RingReadStatus readStep(uint64_t& cursor, 
-                                   RingReadMode mode,
+                                   RingReadMode mode, 
                                    RingSlotView& view, 
                                    uint64_t& lost) const {
         const uint64_t rseq = cursor;
@@ -379,8 +387,10 @@ public:
             // 之一：槽位形态相同，判断依据必须在 ring 这一侧。
             const uint64_t wm = committedWatermark();
             if (wm > rseq) {
-                lost = wm - rseq;
-                cursor = wm;
+                // [FIX-CONS2] 精确落点：跳到第一个有效数据槽，而非 wm
+                const uint64_t resume = findResumePoint(rseq, wm);
+                lost = resume - rseq;
+                cursor = resume;
                 return RingReadStatus::JUMP_ABANDONED;
             }
             lost = 1;
@@ -388,14 +398,16 @@ public:
             return RingReadStatus::SKIP;
         }
 
-        // ---- 慢路径：章对不上（从未写过 / 整圈覆盖 / 上一圈残骸） ----
+        // ---- 慢路径：章对不上 (从未写过 / 整圈覆盖 / 上一圈残骸)  ----
         if (mode == RingReadMode::SKIP_HOLES) {
-            // [FIX-DELIVER] 已放弃区间（与快路径 len==0 分支同源同序：
-            // 水位判断先于覆盖判断，与旧 consumeOne 的分支次序一致）
+            // [FIX-DELIVER] 已放弃区间 (与快路径 len==0 分支同源同序：
+            // 水位判断先于覆盖判断，与旧 consumeOne 的分支次序一致) 
             const uint64_t wm = committedWatermark();
             if (wm > rseq) {
-                lost = wm - rseq;
-                cursor = wm;
+                // [FIX-CONS2] 慢路径同款精确落点
+                const uint64_t resume = findResumePoint(rseq, wm);
+                lost = resume - rseq;
+                cursor = resume;
                 return RingReadStatus::JUMP_ABANDONED;
             }
         }
@@ -412,12 +424,42 @@ public:
         cursor = rseq + 1;
         return RingReadStatus::SKIP;
     }
+    // ============================================================
+    // [FIX-CONS2] 已放弃区间的精确落点 —— [BUG-CONS] 销账修复
+    // 原委：JUMP_ABANDONED 此前一律落到提交水位 wm。但 wm 与 expected
+    // 之间可能横着大段"已解码、已提交的有效数据" (500k 实测：committer
+    // 跳过指令单次仅 ~百条，消费者却一步跳到 wm，累计 178 万条有效数据
+    // 被当作"已放弃"跳掉——delivered 与 consumed 差额的全部来源；
+    // 300k 时代同款表现为"跳 1 条洞、丢 33 万条数据") 。
+    // 水位语义只承诺"cursor 处这条被放弃了"，从未承诺"到 wm 为止
+    // 全部被放弃"。
+    // 原理：从 from 向前扫描第一个"章对得上且有数据"的槽位
+    //  (s.seq == probe && s.len > 0) ——那里就是有效数据的恢复点。
+    // 扫描上界取 wm 快照：wm 以下槽位已被 commitBatch 发布、不可变，
+    // 读安全 (两阶段契约不变) ；扫到 wm 仍无数据 ⇒ [from, wm) 全部
+    // 放弃，落回 wm，行为与旧版完全一致。
+    // 成本：扫描宽度 = 真实放弃宽度。committer 的 markEmpty/SKIP-WAL
+    // 本来就是 O(区间) 逐槽写的，消费者对称 O(区间) 扫一次不引入新的
+    // 数量级；每次 JUMP 只扫一次，均摊到被跳过的条数上。
+    // 注：len==0 但 slot_seq==probe 的槽 (markEmpty/回填空洞) 跳过；
+    // slot_seq != probe 的槽 (从未写/上一圈残骸) 也跳过——它们同属
+    // 被放弃段，形态不同而已。
+    // ============================================================
+    inline uint64_t findResumePoint(uint64_t from, uint64_t wm) const {
+        uint64_t probe = from;
+        while (probe < wm) {
+            const Slot& s = slotAt(probe);
+            if (s.seq == probe && s.len > 0) break;
+            ++probe;
+        }
+        return probe;   // == wm 表示 [from, wm) 全部放弃
+    }
     // public 消费者接口区：
-    // [BP-3] 读水位上报（写侧唯一：DataFetcher::run）
+    // [BP-3] 读水位上报 (写侧唯一：DataFetcher::run) 
     inline void reportRead(uint64_t seq) {
         read_progress_.store(seq, std::memory_order_release);
     }
-    // [BP-3] 读水位查询（读侧：Broker::publish 背压判定）
+    // [BP-3] 读水位查询 (读侧：Broker::publish 背压判定) 
     inline uint64_t readProgress() const {
         return read_progress_.load(std::memory_order_acquire);
     }

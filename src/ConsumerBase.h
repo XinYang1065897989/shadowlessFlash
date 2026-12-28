@@ -10,16 +10,14 @@
 #include <thread>
 #include <chrono>
 #include <exception>
-#include <cstdlib>
 #include <memory>
 #include <vector>
 #include <cstring>
 #include "MsgCodec.h"
 #include "Logger.h"
 #include "NetMessage.h"
-
 // ============================================================
-// 1. ConsumerSlot —— 消费者进度槽位（64 字节对齐）
+// 1. ConsumerSlot —— 消费者进度槽位 (64 字节对齐) 
 // ============================================================
 struct alignas(64) ConsumerSlot {
     std::atomic<uint64_t> target_seq;   // 消费者已消费到的 seq
@@ -29,9 +27,8 @@ struct alignas(64) ConsumerSlot {
     ConsumerSlot() : target_seq(0) {}
 };
 static_assert(sizeof(ConsumerSlot) == 64, "ConsumerSlot must be exactly 64 bytes");
-
 // ============================================================
-// 2. DedupGate —— 幂等去重层（位图窗口）
+// 2. DedupGate —— 幂等去重层 (位图窗口) 
 // ============================================================
 class DedupGate {
 public:
@@ -52,7 +49,7 @@ public:
         return Verdict::ACCEPT;
     }
 
-    // 兼容旧调用语义（仅内部统计用），主路径走 classify
+    // 兼容旧调用语义 (仅内部统计用) ，主路径走 classify
     bool try_accept(uint64_t seq) { return classify(seq) == Verdict::ACCEPT; }
 
 private:
@@ -75,12 +72,13 @@ private:
             // 尾部残留位：word_shift 块内低于 bit_shift 的位已不代表新窗口
             const uint32_t bit_shift = static_cast<uint32_t>(shift % 64);
             if (bit_shift > 0) {
-                const uint64_t keep = ~((1ULL << bit_shift) - 1);
+                // [DEDUP-TAIL] 尾字：右移后高位自然补零，低位是有效数据 (旧尾字的 [bit_shift, 64) 位，
+                // 对应窗口最末端 ≈ 当前流头)，不可再清——旧实现在此清低位，滑窗一次就忘掉流头前 ≤63 条的去重位
                 for (size_t i = 0; i + 1 < bitmap_.size(); ++i) {
                     bitmap_[i] = (bitmap_[i] >> bit_shift)
-                               | (bitmap_[i + 1] << (64 - bit_shift));
+                              | (bitmap_[i + 1] << (64 - bit_shift));
                 }
-                bitmap_.back() = (bitmap_.back() >> bit_shift) & keep;
+                bitmap_.back() = (bitmap_.back() >> bit_shift);
             }
         }
         base_seq_ = new_base;
@@ -113,7 +111,7 @@ public:
     {
         if (!initialized_) { next_expected_ = seq; initialized_ = true; }
         // [FIX-RB-SKIP] 把头部推过 committer 已宣告跳过的区间，
-        // 区间内已缓存的条目降级派发（数据是真的，只是乱序交付）
+        // 区间内已缓存的条目降级派发 (数据是真的，只是乱序交付) 
         uint64_t cto = committed_to_.load(std::memory_order_acquire);
         if (cto > next_expected_) {
             auto it = pending_.begin();
@@ -177,7 +175,7 @@ public:
     // ================================================================
     // [FIX-RB-SKIP] committer 推进 watermark 的登记
     // 语义：watermark 以下的所有 seq 已被提交侧宣告不会再送达
-    // （正常提交或 SKIP-WAL 跳过）。feed() 收到后把 next_expected_
+    //  (正常提交或 SKIP-WAL 跳过) 。feed() 收到后把 next_expected_
     // 推过 watermark，并将 pending_ 中落在区间内的条目降级派发。
     // 线程安全：committer 线程写、consumer 线程读，原子量。
     // ================================================================
@@ -190,7 +188,7 @@ public:
     }
 
 private:
-    // 已提交推进的最高边界（不含）
+    // 已提交推进的最高边界 (不含) 
     std::atomic<uint64_t> committed_to_{0};
 
     void flush_consecutive(
@@ -232,17 +230,17 @@ public:
         std::function<void(uint64_t seq, const void* data, uint32_t len)> on_dead_letter;
 
         // [SER] TLV 字节 → 业务结构体。
-        //   返回 false = 解析失败 / 类型不符，整条丢弃（绝不把半解的数据交给业务）。
+        //   返回 false = 解析失败 / 类型不符，整条丢弃 (绝不把半解的数据交给业务) 。
         //   outData/outLen 指向 hook 自己持有的存储，必须活到 dispatch 返回之后；
-        //   dispatch 是同步调用，用 thread_local 即可（每 consumer 一个线程）。
-        //   为空时跳过解析，直接把原始 TLV 字节交给业务（不静默丢，好排查）。
+        //   dispatch 是同步调用，用 thread_local 即可 (每 consumer 一个线程) 。
+        //   为空时跳过解析，直接把原始 TLV 字节交给业务 (不静默丢，好排查) 。
         std::function<bool(const void* data, uint32_t len,
                            const void** outData, uint32_t* outLen)> on_decode;
     };
 
     // [MODIFIED] const& 入参。
-    //   Callbacks 含 4 个 std::function，值传会触发一次深拷贝（堆分配 + 捕获拷贝）。
-    //   调用点 MainReceiver.cxx 传 lvalue（rc_cfg / rc_cbs 都是栈变量），
+    //   Callbacks 含 4 个 std::function，值传会触发一次深拷贝 (堆分配 + 捕获拷贝) 。
+    //   调用点 MainReceiver.cxx 传 lvalue (rc_cfg / rc_cbs 都是栈变量) ，
     //   const& 入参省掉这次拷贝，只在成员初始化时拷贝一次。
     ReliableConsumer(const Config& cfg, 
                      const Callbacks& cbs)
@@ -270,8 +268,7 @@ public:
         }
         if (verdict == DedupGate::Verdict::TOO_OLD) {
             stats_.too_old.fetch_add(1, std::memory_order_relaxed);
-            if (!is_replay) return;
-            // 实时流与重放流一律丢弃，仅计数留痕（可对账）：
+            // 实时流与重放流一律丢弃，仅计数留痕 (可对账) ：
             // 喂给 reorder_ 也会被 seq < next_expected_ 丢弃，直接 return 省一次函数调用。
             return;
         }
@@ -316,7 +313,7 @@ private:
                 stats_.decode_fail.fetch_add(1, std::memory_order_relaxed);
                 const uint64_t c = stats_.decode_fail.load(std::memory_order_relaxed);
                 if (c < 5 || c % 1000 == 0) {      // 与全仓其他错误日志同款节流
-                    LOG_ERROR("[CODEC] seq=%llu 解码失败 len=%u（累计=%llu）",
+                    LOG_ERROR("[CODEC] seq=%llu 解码失败 len=%u (累计=%llu) ",
                               (unsigned long long)seq, len, (unsigned long long)c);
                 }
                 return;
@@ -335,7 +332,7 @@ private:
                 // 与 decode_fail 分开：那是"解不出来"，这是"解出来了但不是这个格式"
                 const uint64_t c = stats_.parse_fail.fetch_add(1, std::memory_order_relaxed);
                 if (c < 5 || c % 1000 == 0) {          // 与全仓其他错误日志同款节流
-                    LOG_ERROR("[SER] seq=%llu TLV 解析失败（len=%u 累计=%llu）",
+                    LOG_ERROR("[SER] seq=%llu TLV 解析失败 (len=%u 累计=%llu) ",
                               (unsigned long long)seq, len, (unsigned long long)(c + 1));
                 }
                 return;
@@ -346,8 +343,8 @@ private:
 #endif
         bool success = false;
         int attempt = 0;
-        // 首次尝试的通道由 is_replay 决定；重试统一走 on_message（补偿回调可能带副作用，
-        // 重放失败意味着补偿本身可能没做完，重试应走业务处理而非重复补偿）。
+        // 首次尝试的通道由 is_replay 决定；重试统一走 on_message (补偿回调可能带副作用，
+        // 重放失败意味着补偿本身可能没做完，重试应走业务处理而非重复补偿) 。
         bool first_is_compensate = is_replay && cfg_.enable_compensation && (bool)cbs_.on_compensate;
 
         while (attempt <= cfg_.max_retry) {

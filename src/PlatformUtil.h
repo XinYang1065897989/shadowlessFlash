@@ -16,7 +16,6 @@
   #include <unistd.h>
   #include <stdint.h>
   #include <atomic>
-  #include <pthread.h>
   #include <cstdio>
   #include <cstdarg>
 #elif defined(_WIN32)
@@ -50,7 +49,7 @@ static inline void pin_thread_to_core(int core) {
 }
 
 // ============================================================
-// futex 工具（Linux 进程内私有等待）
+// futex 工具 (Linux 进程内私有等待) 
 // ============================================================
 static inline int futex_wait(std::atomic<uint32_t>* addr, uint32_t val) {
 #if defined(__linux__)
@@ -87,7 +86,7 @@ static inline int futex_wake(std::atomic<uint32_t>* addr, int count) {
 // CRC32
 // ============================================================
 // CRC32 实现选择
-//   0 = BASIC    ：（查表版，CRC-32/ISO-HDLC，多项式 0xEDB88320）
+//   0 = BASIC    ： (查表版，CRC-32/ISO-HDLC，多项式 0xEDB88320) 
 //                  逐字节查表，1KB 表，代码简洁，作为兜底与参考
 //   1 = SLICE8   ：slice-by-8，8KB 表，256B 输入下约 2-3x 吞吐
 // ============================================================
@@ -185,7 +184,7 @@ inline uint32_t crc32_calc(const void* data, size_t len) {
 }
 
 // ============================================================
-// [RX-OBS] 线程命名（top -H / [RX-CPU] 按名字聚合，上限 15 字符）
+// [RX-OBS] 线程命名 (top -H / [RX-CPU] 按名字聚合，上限 15 字符) 
 // ============================================================
 #if defined(__linux__)
 inline void set_thread_name_v(pthread_t h, const char* fmt, va_list ap) {
@@ -206,7 +205,7 @@ inline void set_thread_name(void*, const char*, ...) {}
 inline void set_thread_name_self(const char*, ...) {}
 #endif
 
-// [RX-OBS] 轻量单调时钟（vDSO，自旋预算用）
+// [RX-OBS] 轻量单调时钟 (vDSO，自旋预算用) 
 static inline uint64_t now_steady_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();

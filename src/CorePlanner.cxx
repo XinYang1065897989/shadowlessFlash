@@ -72,7 +72,6 @@ void CorePlanner::initDefault() {
     cfg.smt_aware            = true;
     init(cfg);
 }
-
 // ============================================================
 // SMT 拓扑检测
 //   读取 /sys/devices/system/cpu/cpuN/topology/thread_siblings_list
@@ -81,8 +80,8 @@ void CorePlanner::initDefault() {
 // ============================================================
 // ============================================================
 // [D1-2] parseCpuList —— 由匿名命名空间提升为公开静态方法
-// 原实现原样搬入，唯一改动是作用域与链接（见 [D1-1]）。
-// 解析格式不变：支持 "0-6,16-22"（逗号分隔 + 区间写法），
+// 原实现原样搬入，唯一改动是作用域与链接 (见 [D1-1]) 。
+// 解析格式不变：支持 "0-6,16-22" (逗号分隔 + 区间写法) ，
 // 兼容 "0,8"、"0-1" 等 sysfs thread_siblings_list 的所有形态。
 // ============================================================
 std::vector<int> CorePlanner::parseCpuList(const std::string& s) {
@@ -275,10 +274,10 @@ int CorePlanner::acquireExclusive(CoreRole role, const std::string& tag) {
 
 // ============================================================
 // ★ FIX (F3): acquirePhysicalCore —— 独占整个物理核
-//   场景：UDP_RECV 等关键路径角色必须独占物理核（含 SMT 兄弟核），
+//   场景：UDP_RECV 等关键路径角色必须独占物理核 (含 SMT 兄弟核) ，
 //   否则兄弟核被其它角色占用会导致流水线争抢，吞吐下降。
 //   行为：找第一个所有逻辑核都空闲的物理核，全部标记 used，
-//   返回主逻辑核（pc.front()）作为绑定目标。
+//   返回主逻辑核 (pc.front()) 作为绑定目标。
 // ============================================================
 int CorePlanner::acquirePhysicalCore(CoreRole role, const std::string& tag) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -345,12 +344,12 @@ std::vector<int> CorePlanner::acquirePool(CoreRole role, const std::string& tag)
     // [C4-1] exclusive_reserve 从"只打印"变"真执法"
     // 原委：500k/300k 两轮日志均自证
     //   "no core for pool TCP_RETRANS ... (available=0 reserve=4)"
-    // ——reserve=4 只进了日志，从未参与 available 计算。池子（encoder/
-    // background）与独占把核吃光后，最后一个来申请的 TCP_RETRANS
+    // ——reserve=4 只进了日志，从未参与 available 计算。池子 (encoder/
+    // background) 与独占把核吃光后，最后一个来申请的 TCP_RETRANS
     // 必然拿 0，发送端重传 worker 无核漂移整个运行期。
     // 原理：available 扣除 reserve，给晚到的关键申请留白。
-    // 定向豁免：TCP_RETRANS 自身不扣（它就是 reserve 要保护的对象，
-    // 否则它也被自己的预留挡在门外）。其余池（encoder/background）
+    // 定向豁免：TCP_RETRANS 自身不扣 (它就是 reserve 要保护的对象，
+    // 否则它也被自己的预留挡在门外) 。其余池 (encoder/background) 
     // 不得再吃掉 reserve。available 可为负 → max(0,...) 已兜底。
     // ============================================================
     const int reserve = (role == CoreRole::TCP_RETRANS_POOL) ? 0 : cfg_.exclusive_reserve;
@@ -388,7 +387,7 @@ void CorePlanner::release(CoreRole role, const std::string& tag) {
     if (tag_it == tag_to_core_.end()) return;
     int core = tag_it->second;
 
-    // ★ 归还该 tag 占用的全部逻辑核（独占物理核场景含 SMT 兄弟核）
+    // ★ 归还该 tag 占用的全部逻辑核 (独占物理核场景含 SMT 兄弟核) 
     auto sib_it = tag_to_siblings_.find(tag);
 
     if (sib_it != tag_to_siblings_.end()) {
@@ -397,7 +396,7 @@ void CorePlanner::release(CoreRole role, const std::string& tag) {
         }
         tag_to_siblings_.erase(sib_it);
     } else {
-        used_cores_.erase(core);   // 兜底（不应走到）
+        used_cores_.erase(core);   // 兜底 (不应走到) 
     }
     tag_to_core_.erase(tag_it);
 

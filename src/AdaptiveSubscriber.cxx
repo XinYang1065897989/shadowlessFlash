@@ -5,11 +5,8 @@
 #include <chrono>
 #include <thread>
 #include <cstdio>
-#include <cstdlib>
-
-// 全局唤醒版本号（定义在 Coordinator.cxx）
+// 全局唤醒版本号 (定义在 Coordinator.cxx) 
 extern std::atomic<uint64_t> g_wake_version;
-
 // ============================================================
 // 构造
 // ============================================================
@@ -105,8 +102,8 @@ void AdaptiveSubscriber::stop() {
     //   记在 AB_DRAIN 而不是 AB_UNKNOWN：正常停机也会 +1，不代表出错。
     reassembler_.drain();
 
-    LOG_INFO("AdaptiveSubscriber[%s] 停止（拼包 read=%llu opened=%llu "
-             "complete=%llu abort=%llu inMsg=%d）",
+    LOG_INFO("AdaptiveSubscriber[%s] 停止 (拼包 read=%llu opened=%llu "
+             "complete=%llu abort=%llu inMsg=%d) ",
              name_.c_str(),
              (unsigned long long)reassembler_.fragmentsRead(),
              (unsigned long long)reassembler_.opened(),
@@ -123,13 +120,8 @@ void AdaptiveSubscriber::run() {
     int core = CorePlanner::instance().acquireExclusive(CoreRole::CONSUMER, tag);
     if (core < 0) core = pin_core_;
     if (core >= 0) pin_thread_to_core(core);
-
-    // [RX-PERF ②A] 自旋预算（µs），RX_SPIN_US 环境变量可调，0=关闭
-    static const uint64_t spin_ns = [] {
-        const char* e = std::getenv("RX_SPIN_US");
-        const unsigned long long us = e ? std::strtoull(e, nullptr, 10) : 20ull;
-        return us * 1000ull;
-    }();
+    // [RX-PERF ②A] 自旋预算 (编译期常量，GlobalConfig.h RX_CONSUMER_SPIN_US)，0=关闭
+    static constexpr uint64_t spin_ns = RX_CONSUMER_SPIN_US * 1000ull;
 
     uint64_t my_rseq = 0;
     ConsumerSlot* my_slot = &coordinator_.getSlot(consumer_id_);
@@ -141,7 +133,7 @@ void AdaptiveSubscriber::run() {
         {
             const uint64_t wseq0 = ring_.writeSeq();
             if (wseq0 > my_rseq) {
-                // [RX-LAT] 每次唤醒只采样一次积压深度（条数）
+                // [RX-LAT] 每次唤醒只采样一次积压深度 (条数) 
                 probe_lat(LAT_CONS_BACKLOG).add(wseq0 - my_rseq);
             }
             while (true) {
@@ -152,7 +144,7 @@ void AdaptiveSubscriber::run() {
         }
 
         // 2. [RX-PERF ②A] 自适应自旋：预算内等新数据或精准唤醒，
-        //    把高频提交下的 futex 往返（syscall+调度+缓存冷却）吸收成
+        //    把高频提交下的 futex 往返 (syscall+调度+缓存冷却) 吸收成
         //    CPU_PAUSE。预算耗尽才走 futex 睡眠，低速率下浪费可忽略。
         if (spin_ns > 0) {
             const uint32_t cur0 = my_ctx_->per_epoch.load(std::memory_order_acquire);
@@ -176,24 +168,24 @@ void AdaptiveSubscriber::run() {
 }
 
 // ============================================================
-// 静态采样器：每 1000 条记录一次（避免刷屏）
+// 静态采样器：每 1000 条记录一次 (避免刷屏) 
 // ============================================================
 static ProbeSampler g_consume_sampler(1000);
 
 // ============================================================
-// 消费单条：正常路径读槽投递；异常路径（空洞/整圈覆盖/已放弃区间）
+// 消费单条：正常路径读槽投递；异常路径 (空洞/整圈覆盖/已放弃区间) 
 // 全部由 ring 读游标服务裁决，本函数只处理副作用。
 // ============================================================
 inline void AdaptiveSubscriber::consumeOne(ConsumerSlot* my_slot, uint64_t& my_rseq) {
     // ================================================================
     // [RC-3] 读游标服务：[F3-1] 与 [FIX-DELIVER] 的四分支决策
-    // （数据 / 已放弃区间 / 整圈覆盖 / 空洞）收编到 ring 本尊。
+    //  (数据 / 已放弃区间 / 整圈覆盖 / 空洞) 收编到 ring 本尊。
     //
     // 本端选 SKIP_HOLES：len==0 不算数据；"已放弃区间"由服务内的
     // 提交水位判断承担——SKIP-WAL、死块占位、orphan 兜底提交的槽位
     // 形态都是 slot.seq==cursor 且 len==0，只有水位能区分"上游已
     // 放弃"还是"还没写"。原实现 delivered 冻结在 200 万条的事故
-    // （[FIX-DELIVER]），其判断依据从此长在服务里，不再依赖每个
+    //  ([FIX-DELIVER]) ，其判断依据从此长在服务里，不再依赖每个
     // 消费者自觉记得查水位。
     //
     // 服务已推进 my_rseq，调用方不得再自行 +1。
@@ -213,8 +205,8 @@ inline void AdaptiveSubscriber::consumeOne(ConsumerSlot* my_slot, uint64_t& my_r
         // 拷贝。
         //
         // feed() 的返回值恰好就是"这次交付了一条完整消息"：
-        // SINGLE → true（直通交付）
-        // LAST → true（拼完交付）
+        // SINGLE → true (直通交付) 
+        // LAST → true (拼完交付) 
         // FIRST/MIDDLE/UNKNOWN → false
         // 所以 delivered 用 fetch_add(1)，只在真交付时写一次。
         const bool delivered_one = reassembler_.feed(
@@ -231,24 +223,24 @@ inline void AdaptiveSubscriber::consumeOne(ConsumerSlot* my_slot, uint64_t& my_r
 
     // ---------- 异常路径：丢失入账 + 按原因分桶打日志 ----------
     // 分桶保留：两种 JUMP 的诊断含义完全不同——"越过已放弃区间"是
-    // 有损路径的预期行为（SKIP-WAL/死块占位），"环形缓冲被覆盖"是
+    // 有损路径的预期行为 (SKIP-WAL/死块占位) ，"环形缓冲被覆盖"是
     // 背压失效的警报信号。合并日志会丢掉这个区分度。
     lost_count_.fetch_add(lost, std::memory_order_relaxed);
     if (st == RingReadStatus::JUMP_ABANDONED) {
-        LOG_WARN(1000, "[Consumer %u] 越过已放弃区间: %llu -> %llu（丢 %llu 条）",
+        LOG_WARN(1000, "[Consumer %u] 越过已放弃区间: %llu -> %llu (丢 %llu 条) ",
                  consumer_id_,
                  (unsigned long long)(my_rseq - lost),
                  (unsigned long long)my_rseq,
                  (unsigned long long)lost);
     } else if (st == RingReadStatus::JUMP_WRAPPED) {
-        LOG_WARN(1000, "[Consumer %u] 环形缓冲被覆盖，跳跃 %llu -> %llu（丢 %llu 条）",
+        LOG_WARN(1000, "[Consumer %u] 环形缓冲被覆盖，跳跃 %llu -> %llu (丢 %llu 条) ",
                  consumer_id_,
                  (unsigned long long)(my_rseq - lost),
                  (unsigned long long)my_rseq,
                  (unsigned long long)lost);
     } else {
-        // 空洞是常态（丢包/死块），限流打点，便于统计有损率
-        LOG_DEBUG(1000, "[Consumer %u] 空洞 seq=%llu（len 缺失），跳过 1 条",
+        // 空洞是常态 (丢包/死块) ，限流打点，便于统计有损率
+        LOG_DEBUG(1000, "[Consumer %u] 空洞 seq=%llu (len 缺失) ，跳过 1 条",
                   consumer_id_, (unsigned long long)(my_rseq - 1));
     }
     my_slot->target_seq.store(my_rseq, std::memory_order_release);

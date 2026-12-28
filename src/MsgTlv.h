@@ -2,7 +2,7 @@
 //  MsgTlv.h —— C++11 编译期结构体描述 + TLV 编解码 + 消息信封
 //
 //  不依赖反射、不依赖外部库。
-//  做法是"静态访问者"（C++11 下唯一零成本的路子）：
+//  做法是"静态访问者" (C++11 下唯一零成本的路子) ：
 //    结构体里写一个 bus_visit 模板函数，把每个字段推给访问者；
 //    访问者类型在编译期确定，没有虚函数、没有 map、没有类型擦除，
 //    -O2 下生成的代码与手写 encode/decode 等价。
@@ -19,7 +19,7 @@
 //        template <class V> void bus_visit(V& v) {
 //            v(1, seq); v(2, qty); v(3, price); v(4, sym);
 //            v.msg(5, in);                     // 嵌套结构
-//            v.arr(6, ids);                    // 数值数组（packed）
+//            v.arr(6, ids);                    // 数值数组 (packed) 
 //        }
 //        template <class V> void bus_visit(V& v) const {   // 编码用这个
 //            v(1, seq); v(2, qty); v(3, price); v(4, sym);
@@ -30,10 +30,10 @@
 //
 //  编码：bus::MsgWriter w; bus::EncodeVisitor ev(w); order.bus_visit(ev);
 //  解码：bus::MsgReader r(p,n); bus::DecodeVisitor dv(r); order.bus_visit(dv);
-//        之后用 r.ok() 判断整条是否完好（结构性损坏时为 false）。
+//        之后用 r.ok() 判断整条是否完好 (结构性损坏时为 false) 。
 //
-//  字段号规则（发布后不得违反）：
-//    1. 新增字段用新号；解码端没声明的号自动忽略（解码是"按字段号拉取"）。
+//  字段号规则 (发布后不得违反) ：
+//    1. 新增字段用新号；解码端没声明的号自动忽略 (解码是"按字段号拉取") 。
 //    2. 删掉的号永久废弃，不得复用。
 //    3. 改类型 = 删旧号 + 加新号。
 //    4. 0 号保留。
@@ -98,7 +98,7 @@ inline bool getVarint(const uint8_t* p, size_t n, size_t& off, uint64_t& out) {
 }
 
 // ---------------------------------------------------------------- 整数编解码
-// 用类模板而不是两个只差返回类型的函数模板（后者是非法重载）
+// 用类模板而不是两个只差返回类型的函数模板 (后者是非法重载) 
 template <class T, bool S = std::is_signed<T>::value> struct VarintCodec;
 template <class T> struct VarintCodec<T, true> {
     static uint64_t enc(T v) { return zigzag64(static_cast<int64_t>(v)); }
@@ -122,7 +122,7 @@ public:
     uint8_t* mutableData() { return buf_.empty() ? nullptr : &buf_[0]; }
 
     // ---- 标量 ----
-    // 整数统一走模板（按有无符号选 zigzag），避免 int/long/size_t 重载歧义
+    // 整数统一走模板 (按有无符号选 zigzag) ，避免 int/long/size_t 重载歧义
     template <class T>
     typename std::enable_if<std::is_integral<T>::value &&
                             !std::is_same<T, bool>::value, void>::type
@@ -153,7 +153,7 @@ public:
         putLen(id, static_cast<const uint8_t*>(p), n);
     }
 
-    // ---- 数值数组（packed：tag 只出现一次）----
+    // ---- 数值数组 (packed：tag 只出现一次) ----
     template <class T>
     void putPacked(uint32_t id, const T* p, size_t n) {
         putTag(id, W_LEN);
@@ -217,7 +217,7 @@ private:
 // ============================================================================
 //  MsgReader —— 构造时把 TLV 扫成条目表；get 按字段号拉取
 //
-//  拉取式（而不是分派式）的好处：缓冲区里多出来的号（新版本字段）自然被忽略，
+//  拉取式 (而不是分派式) 的好处：缓冲区里多出来的号 (新版本字段) 自然被忽略，
 //  向前兼容不需要写任何额外代码。
 // ============================================================================
 class MsgReader {
@@ -285,7 +285,7 @@ public:
         return child.ok();
     }
 
-    // ---- 同号多次出现（结构体数组）----
+    // ---- 同号多次出现 (结构体数组) ----
     size_t countOf(uint32_t id) const {
         size_t c = 0;
         for (size_t i = 0; i < ents_.size(); ++i)
@@ -414,7 +414,7 @@ private:
 //  访问者：把 bus_visit 接到 Writer / Reader
 //     v(id, member)     标量 / string
 //     v.msg(id, sub)    嵌套结构
-//     v.arr(id, vec)    数值数组（vector<int32_t> 之类）
+//     v.arr(id, vec)    数值数组 (vector<int32_t> 之类) 
 //     v.arrMsg(id, vec) 结构体数组
 // ============================================================================
 struct EncodeVisitor {
@@ -478,11 +478,11 @@ struct DecodeVisitor {
 // ============================================================================
 //  信封：每条消息都带 type_id，接收端据此决定解成哪个结构体
 //    field 1 (varint) : msg_type
-//    field 2 (len)    : 业务体（嵌套 TLV，内部字段号从 1 重新开始）
+//    field 2 (len)    : 业务体 (嵌套 TLV，内部字段号从 1 重新开始) 
 //
 //  ★ 序列化没有"自识别"能力，这个 type 字段不可省：
 //    TLV 字节与任意业务字节没有区分特征，接收端无法靠内容猜类型。
-//    （压缩可以省，因为 zstd 帧头自带 magic；序列化不行。）
+//     (压缩可以省，因为 zstd 帧头自带 magic；序列化不行。) 
 // ============================================================================
 static const uint32_t ENV_TYPE = 1;
 static const uint32_t ENV_BODY = 2;
@@ -501,7 +501,7 @@ inline size_t encodeMsg(uint32_t type, const T& msg, std::vector<uint8_t>& out) 
     return out.size();
 }
 
-// 解码：type 不符或结构损坏都返回 false（调用方据此丢弃整条）
+// 解码：type 不符或结构损坏都返回 false (调用方据此丢弃整条) 
 template <class T>
 inline bool decodeMsg(uint32_t expectType, const void* p, size_t n, T& msg) {
     MsgReader r(p, n);
@@ -516,7 +516,7 @@ inline bool decodeMsg(uint32_t expectType, const void* p, size_t n, T& msg) {
     return body.ok();
 }
 
-// 诊断用：只读 type，不解析业务体（排障打日志用）
+// 诊断用：只读 type，不解析业务体 (排障打日志用) 
 inline bool peekType(const void* p, size_t n, uint32_t& type) {
     MsgReader r(p, n);
     return r.ok() && r.get(ENV_TYPE, type);

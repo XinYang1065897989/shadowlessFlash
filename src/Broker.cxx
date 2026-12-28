@@ -18,11 +18,11 @@ Broker::Broker(MultiTierRingBuffer& ring, WAL* wal)
 {
     if (!wal_) {
         wal_pipeline_enabled_ = false;
-        LOG_INFO("Broker: WAL 管线已禁用（接收端模式）");
+        LOG_INFO("Broker: WAL 管线已禁用 (接收端模式) ");
         return;
     }
     wal_pipeline_enabled_ = true;
-    // [DC-5] 旧的 WAL 请求对象池预分配说明保留（见 broker.h [DC-1]）
+    // [DC-5] 旧的 WAL 请求对象池预分配说明保留 (见 broker.h [DC-1]) 
     sorted_seq_set_.reserve(4096);
     wal_min_seq_running_.store(true);
     wal_min_seq_thread_ = std::thread(&Broker::walMinSeqLoop, this);
@@ -69,7 +69,7 @@ void Broker::shutdown() {
     bool expected = true;
     if (!running_.compare_exchange_strong(expected, false)) return;
     // ★ 契约：所有 Publisher 线程必须在调用 shutdown 之前先 join。
-    //   本函数开始后 publish 一律返回 UINT64_MAX（见 publish 入口门闩），
+    //   本函数开始后 publish 一律返回 UINT64_MAX (见 publish 入口门闩) ，
     //   publishChain 退出时的 drain 假设此后无新数据。
     backpressure_enabled_.store(false, std::memory_order_release);
     for (auto& sub : subs_) { sub->stop(); }
@@ -84,7 +84,7 @@ void Broker::shutdown() {
 //   跨进 ring 之前一次做完，并且用 reserveSeqN 一次性拿到连续的 seq 区间 ——
 //   这样"seq 连续 ⇒ 同一条消息"就是构造性成立的，而不是靠调用者自觉。
 //
-//   每片的状态（SINGLE/FIRST/MIDDLE/LAST）随 Slot.fragState 往下传：
+//   每片的状态 (SINGLE/FIRST/MIDDLE/LAST) 随 Slot.fragState 往下传：
 //   接收端拼包器靠它决定"这一片能不能开一条新消息 / 能不能收尾"。
 // ============================================================
 uint64_t Broker::publishFragmented(const void* data, 
@@ -119,7 +119,7 @@ uint64_t Broker::publishFragmented(const void* data,
 
     // 背压：整条消息要么全进，要么不进。半条消息进了 ring 是最坏的形态 ——
     // 拼包器会永远等不到末片，超时后整条作废，还白占了槽位。
-    // publishFragmented 背压循环（[修改点2] 注释同步更新为 [BP-3]）：
+    // publishFragmented 背压循环 ([修改点2] 注释同步更新为 [BP-3]) ：
     if (backpressure_enabled_.load(std::memory_order_relaxed)) {
         while (ring_.writeSeq() - ring_.readProgress() >= CONSUME_LAG_LIMIT) {
             if (!running_.load(std::memory_order_relaxed)) {
@@ -132,7 +132,7 @@ uint64_t Broker::publishFragmented(const void* data,
         }
     }
 
-    // 一次抢占整段连续 seq（内部的容量检查保证这一段放得下）
+    // 一次抢占整段连续 seq (内部的容量检查保证这一段放得下) 
     const uint64_t reservedSeqs = ring_.reserveSeqN(frags);
 
     PROBE_RECORD(PROBE_BROKER_RESERVE_SEQ, reservedSeqs, frags);
@@ -160,7 +160,7 @@ uint64_t Broker::publishFragmented(const void* data,
         for (uint32_t i = 0; i < frags; ++i) {
             // 序号入队：water 提交由后续 publishChain 负责，顺序必须与 seq 一致
             while (!committed_seq_queue_.push(reservedSeqs + i)) { 
-                LOG_WARN(5000, "Broker shutdown, 排空提交序号至 committed_seq_queue_ 后退出!");
+                LOG_WARN(5000, "[BP] committed_seq_queue_ 满，自旋等待 (WAL 排队背压) !");
                 CPU_PAUSE(); 
             }
         }
@@ -197,11 +197,11 @@ uint64_t Broker::publish(const void* data, uint32_t len) {
         return UINT64_MAX;
     }
     // [FIX] 长度检查。writeAtSafe 对 len > MAX_MSG_SIZE 会静默截断
-    //   （memcpy 不执行，但 s.len 字段设为 MAX_MSG_SIZE），导致 ring
+    //    (memcpy 不执行，但 s.len 字段设为 MAX_MSG_SIZE) ，导致 ring
     //   slot 里是垃圾数据、后续消费端读出错误内容。
     //   在入口显式拒绝，避免静默损坏。
 #if ENABLE_MSG_FRAGMENTATION
-    // [FRAG-A] 分片[开]：任意长度走分片路径（接收端拼包器就位后才可开启）
+    // [FRAG-A] 分片[开]：任意长度走分片路径 (接收端拼包器就位后才可开启) 
     if (len > MAX_MSG_SIZE) {
         return publishFragmented(data, len);
     }
@@ -225,7 +225,7 @@ uint64_t Broker::publish(const void* data, uint32_t len) {
     // //   256k 上限 << MAX_CAP (1M)，留足安全余量。
 
     // [修改点2] 改读 ring 水位，与 fetcher 生命周期彻底解耦。
-    // 256k << MAX_CAP(1M)，保护 SenderDataItem 裸指针不被绕圈覆盖（P0-2）。
+    // 256k << MAX_CAP(1M)，保护 SenderDataItem 裸指针不被绕圈覆盖 (P0-2) 。
     // publish() 背压循环同理：
     if (backpressure_enabled_.load(std::memory_order_relaxed)) {
         // 检查到消费者落后时, 触发背压的落后阈值
@@ -252,13 +252,12 @@ uint64_t Broker::publish(const void* data, uint32_t len) {
     if (wal_pipeline_enabled_) {
         // 发送端：writerLoop 排序后统一提交
         while (!committed_seq_queue_.push(seq)) { 
-            LOG_WARN(5000, "Broker shutdown, 排空提交序号至 committed_seq_queue_ 后退出!");
-
+            LOG_WARN(5000, "[BP] committed_seq_queue_ 满，自旋等待 (WAL 排队背压) !");
             CPU_PAUSE(); 
         }
         PROBE_RECORD(PROBE_BROKER_ENQUEUE, seq, committed_seq_queue_.size());
     } else {
-        // 接收端：无 writer 线程，写完立即推进读水位（写即提交）
+        // 接收端：无 writer 线程，写完立即推进读水位 (写即提交) 
         ring_.commitBatch(seq + 1);
         PROBE_RECORD(PROBE_WRITER_COMMIT, seq + 1, 1);
     }
@@ -311,7 +310,7 @@ AdaptiveSubscriber* Broker::getSubscriber(const std::string& name) const {
 void Broker::updateWALMinReadSeq() {
     if (!wal_) return;
     // ★ P1-2: WAL 保留窗口改为读 FECConfig::WAL_RETAIN_MSGS。
-    //   150000 → 2000000（约 150ms → 约 2s @ 1M msg/s）。
+    //   150000 → FECConfig::WAL_RETAIN_MSGS (日志实测 8000000，16s@500k) 
     //   理由见 FECConfig.h 注释。
     uint64_t now_seq = ring_.writeSeq();
     const uint64_t WINDOW_MSGS = FECConfig::WAL_RETAIN_MSGS;
@@ -333,13 +332,13 @@ void Broker::walMinSeqLoop() {
 }
 
 void Broker::publishChain() {
-    // 绑核：排序官独占核（原逻辑不变）
+    // 绑核：排序官独占核 (原逻辑不变) 
     int core = CorePlanner::instance().acquireExclusive(CoreRole::WRITER, "broker-writer");
     if (core >= 0) {
         pin_thread_to_core(core);
         LOG_INFO("Broker writer 绑核 %d", core);
     } else {
-        LOG_WARN("Broker writer 未绑核（无可用独占核）");
+        LOG_WARN("Broker writer 未绑核 (无可用独占核) ");
     }
 
     constexpr size_t COMMIT_BATCH_SIZE = 64;
@@ -348,21 +347,21 @@ void Broker::publishChain() {
     uint64_t latest_commit_seq = ring_.writeSeq();
 
     // ------------------------------------------------------------------
-    // [SC-1] pended_batch_seqs（vector + 64 槽 reserve）退役 → 双标量
+    // [SC-1] pended_batch_seqs (vector + 64 槽 reserve) 退役 → 双标量
     //
     // 原委：批内 seq 恒为连续递增段——每次入批都来自
-    // latest_commit_seq 的链式 +1（分支③ 与 pending_sorted_seq 的
-    // 放行循环，含 enqueue_hole 之后的空洞统一交接）。批可以横跨
+    // latest_commit_seq 的链式 +1 (分支③ 与 pending_sorted_seq 的
+    // 放行循环，含 enqueue_hole 之后的空洞统一交接) 。批可以横跨
     // 多次排序调用，但全局仍是一条 +1 流。水位 = 批内最大 seq + 1，
-    // 条数 = 计数：两个标量承载 vector 的全部职责（back()+1 /
-    // size() / 空判），省一次堆分配与每条 push_back 的容量检查。
+    // 条数 = 计数：两个标量承载 vector 的全部职责 (back()+1 /
+    // size() / 空判) ，省一次堆分配与每条 push_back 的容量检查。
     // 旧注释"标量完全够用, vector 非必要"至此兑现。
     //
-    // 空批判定用 batch_count（==0），不用 batch_last_seq——seq 0 是
+    // 空批判定用 batch_count (==0) ，不用 batch_last_seq——seq 0 是
     // 合法首条，拿 0 当"空"哨兵会把恰好以 0 开头的批误判为空。
     // ------------------------------------------------------------------
-    uint64_t batch_last_seq = 0;   // 本批最大 seq（仅 batch_count>0 时有意义）
-    size_t   batch_count    = 0;   // 本批条数（0 = 批空）
+    uint64_t batch_last_seq = 0;   // 本批最大 seq (仅 batch_count>0 时有意义) 
+    size_t   batch_count    = 0;   // 本批条数 (0 = 批空) 
     uint64_t batch_start_ns = 0;
     uint64_t total_published_batch_count = 0;
     uint64_t total_published_seq_count = 0;
@@ -382,7 +381,7 @@ void Broker::publishChain() {
             total_published_batch_count++;
             total_published_seq_count += batch_count;
             PROBE_RECORD(PROBE_WRITER_COMMIT, committing_watermark, batch_count);
-            // [RX-LAT] 提交批延迟（µs）：批内第一条入批 → flush
+            // [RX-LAT] 提交批延迟 (µs) ：批内第一条入批 → flush
             if (batch_start_ns != 0) {
                 probe_lat(LAT_WRITER_COMMIT_US).add((now_steady_ns() - batch_start_ns) / 1000);
             }
@@ -394,13 +393,13 @@ void Broker::publishChain() {
 
     // ------------------------------------------------------------------
     // [DC-3b] enqueue_hole：职责收缩为"只回填 ring"
-    // （原注释原样保留：回填 ring 本身 + FRAG_UNKNOWN 防残留 +
-    // WAL 占位由消费点直读产生，见 [DC-3b] 完整说明，此处不重复）
+    //  (原注释原样保留：回填 ring 本身 + FRAG_UNKNOWN 防残留 +
+    // WAL 占位由消费点直读产生，见 [DC-3b] 完整说明，此处不重复) 
     // ------------------------------------------------------------------
     auto enqueue_hole = [&](uint64_t hole_seq) {
         static std::atomic<uint64_t> holes{0};
         uint64_t throttle_count = holes.fetch_add(1, std::memory_order_relaxed);
-        LOG_WARN(1000, "[WRITER] seq=%llu 槽位丢失，回填 len=0 占位（累计 %llu）",
+        LOG_WARN(1000, "[WRITER] seq=%llu 槽位丢失，回填 len=0 占位 (累计 %llu) ",
                  (unsigned long long)hole_seq, (unsigned long long)throttle_count);
         Slot& slot = ring_.slotAtMut(hole_seq);
         slot.len = 0;
@@ -409,9 +408,9 @@ void Broker::publishChain() {
     };
 
     // ------------------------------------------------------------------
-    // [DC-3c] pushing_wal_seq_queue：序号交接（仅入队）
-    // （原注释原样保留：队列满 = WAL 积压 = 背压传导链的中间环，
-    // 容量 8192 与旧设计相同，磁盘停顿仍在 ~8ms 内掐慢源头）
+    // [DC-3c] pushing_wal_seq_queue：序号交接 (仅入队) 
+    //  (原注释原样保留：队列满 = WAL 积压 = 背压传导链的中间环，
+    // 容量 8192 与旧设计相同，磁盘停顿仍在 ~8ms 内掐慢源头) 
     // ------------------------------------------------------------------
     auto pushing_wal_seq_queue = [&](uint64_t seq) {
         while (!wal_seq_queue_.push(seq)) {
@@ -421,11 +420,11 @@ void Broker::publishChain() {
     };
 
     // ------------------------------------------------------------------
-    // [DC-3d] pending_sorted_seq：连锁放行（候车室排水）
-    // （结构与旧实现一致：find(latest_commit_seq) 链式推进，均摊 O(1)；
+    // [DC-3d] pending_sorted_seq：连锁放行 (候车室排水) 
+    //  (结构与旧实现一致：find(latest_commit_seq) 链式推进，均摊 O(1)；
     // 候车 seq 丢数据时走 enqueue_hole 回填——[修改点2] 语义原样保留：
     // 跳过空洞必须补占位，否则 WAL 段内连续性破坏、idx 定位公式失效、
-    // 重传静默错位）
+    // 重传静默错位) 
     // ------------------------------------------------------------------
     auto pending_sorted_seq = [&]() {
         // 查找最后一次已提交的 seq
@@ -459,7 +458,7 @@ void Broker::publishChain() {
             // 继续查找最后一次提交过的 seq
             it = sorted_seq_set_.find(latest_commit_seq);
         }
-        // 背压迟滞解除（原逻辑不变：1M 开 / 512k 关——迟滞防抖）
+        // 背压迟滞解除 (原逻辑不变：1M 开 / 512k 关——迟滞防抖) 
         if (!sorted_seq_set_.empty() && backpressure_enabled_.load(std::memory_order_acquire) &&
             sorted_seq_set_.size() < PENDING_SET_LIMIT / 2) {
             backpressure_enabled_.store(false, std::memory_order_release);
@@ -469,8 +468,8 @@ void Broker::publishChain() {
 
     // ------------------------------------------------------------------
     // [DC-3e] sorting_committed_seq：排序官只剩串行本质
-    // （[修改点3] 排序先行 / [修改点4] 占位推进 / A6 空洞入批
-    //  全部原样保留；[SC-1] 仅把 vector 入批换成双标量）
+    //  ([修改点3] 排序先行 / [修改点4] 占位推进 / A6 空洞入批
+    //  全部原样保留；[SC-1] 仅把 vector 入批换成双标量) 
     // ------------------------------------------------------------------
     auto sorting_committed_seq = [&](uint64_t seq) {
         if ((seq % 1000) == 0) {
@@ -478,7 +477,7 @@ void Broker::publishChain() {
         }
         // [修改点3] 排序判断先行：排序与数据丢失两条路径解耦
         if (seq > latest_commit_seq) {
-            // 分支①：抢先了，进候车室；满仓熔断（1M ≈ 1s 缓冲）
+            // 分支①：抢先了，进候车室；满仓熔断 (1M ≈ 1s 缓冲) 
             // [软熔断]即使满足背压条件, seq 依旧可以进入, 并未被丢弃
             if (sorted_seq_set_.size() >= PENDING_SET_LIMIT &&
                 !backpressure_enabled_.load(std::memory_order_relaxed)) {
@@ -493,7 +492,7 @@ void Broker::publishChain() {
         }
         // 绕圈 seq 告警将被丢弃
         if (seq < latest_commit_seq) {
-            // 分支②：过期号，丢弃（节流日志）
+            // 分支②：过期号，丢弃 (节流日志) 
             LOG_WARN(1000, "[WRITER] 过期序号 %llu, 丢弃", (unsigned long long)seq);
             // 丢弃点
             return;
@@ -507,7 +506,7 @@ void Broker::publishChain() {
         }
         // [顺序]到达 seq 直接提交至 WAL 队列
         pushing_wal_seq_queue(seq);
-        // [SC-1] 标量入批 + 连续性保险丝（同 pending_sorted_seq）
+        // [SC-1] 标量入批 + 连续性保险丝 (同 pending_sorted_seq) 
         if (batch_count > 0 && seq != batch_last_seq + 1) {
             LOG_ERROR(1000, "[WRITER] 批连续性断裂：期望 %llu 实得 %llu",
                       (unsigned long long)(batch_last_seq + 1),
@@ -522,12 +521,12 @@ void Broker::publishChain() {
         if (batch_count >= COMMIT_BATCH_SIZE) flushing_pended_batch();
     };
 
-    // ------------------ 主循环（结构与旧实现一致） ------------------
+    // ------------------ 主循环 (结构与旧实现一致)  ------------------
     while (writer_running_.load(std::memory_order_acquire)) {
         uint64_t seq;
         // 从 commit
         if (!committed_seq_queue_.pop(seq)) {
-            // 队列空：短自旋 + 批龄检查 + 让出 CPU（原逻辑不变）
+            // 队列空：短自旋 + 批龄检查 + 让出 CPU (原逻辑不变) 
             for (int i = 0; i < 1000; ++i) {
                 if (!committed_seq_queue_.empty()) break;
                 CPU_PAUSE();
@@ -549,8 +548,8 @@ void Broker::publishChain() {
         sorting_committed_seq(seq);
     }
 
-    // ------------------ 排水（drain，原逻辑不变） ------------------
-    // 契约：shutdown 前所有 Publisher 已 join（入口门闩保证无新数据）。
+    // ------------------ 排水 (drain，原逻辑不变)  ------------------
+    // 契约：shutdown 前所有 Publisher 已 join (入口门闩保证无新数据) 。
     // 排空 committed_seq_queue_ → 候车室放行 → 提交最后一批。
     uint64_t drained_count = 0;
     uint64_t seq;
@@ -579,42 +578,47 @@ void Broker::walAppendBranch() {
         pin_thread_to_core(core);
         LOG_INFO("Broker wal 绑核 %d", core);
     }
-
-    constexpr size_t BATCH_SIZE = 64;
-    constexpr uint64_t WAL_BATCH_DELAY_US = 50;
-    // 调大 → 落盘批更大，IOPS 更低，但 WAL 延迟增加。
-    // 调小 → 落盘更频繁，IOPS 上升。（原注释保留）
-
+    // ============================================================
+    // [WAL-BATCH-WINDOW] 64/50µs → 256/250µs → 256/1000µs (二调) 。
+    // 250µs 实测 193086/194456=99.3% 仍超时触发、均批 154：
+    // 上游 50µs 时触发每批 ~33 条，250µs 只收 ~4 次 ≈ 130 条，到不了 256；
+    // 1000µs 可收 ~20 次 → 量触发为主。
+    // 代价：WAL 落盘延迟 +≤1ms——提交水位由 publishChain 独立推进，重传读走 mmap 页缓存不受影响。
+    // ============================================================
+    constexpr size_t BATCH_SIZE = 256;
+    // WAL_BATCH_DELAY_US 调大 → 落盘批更大，IOPS 更低，但 WAL 延迟增加。
+    // WAL_BATCH_DELAY_US 调小 → 落盘更频繁，IOPS 上升。 (原注释保留) 
+    constexpr uint64_t WAL_BATCH_DELAY_US = 1000; 
     // ------------------------------------------------------------------
-    // [SC-2] seq_batch[BATCH_SIZE]（512B 栈数组）退役 → 双标量
+    // [SC-2] seq_batch[BATCH_SIZE] (512B 栈数组) 退役 → 双标量
     //
     // 原委：wal_seq_queue_ 的流是严格 +1 连续递增段——生产者唯一
-    // （publishChain 线程），每个 seq 恰好入队一次且按
-    // latest_commit_seq 链式 +1 交接（[DC-3c] 统一交接含空洞占位）。
+    //  (publishChain 线程) ，每个 seq 恰好入队一次且按
+    // latest_commit_seq 链式 +1 交接 ([DC-3c] 统一交接含空洞占位) 。
     // 批内 seq = 首条 + 下标，数组的全部信息被 batch_first_seq +
     // count 承载。
     //
-    // 连续性保险丝（本改动的正确性自保）：pop 时校验
-    // seq == batch_first_seq + count。正常永不触发；一旦断裂（未来
-    // 改动破坏交接链），先落盘当前批、再按实际 seq 重开批——绝不按
-    // 推算下标去读错误槽位（idx 定位公式的正确性前提，见 WAL 站
-    // [修改点5]），响亮失败不静默错位。
+    // 连续性保险丝 (本改动的正确性自保) ：pop 时校验
+    // seq == batch_first_seq + count。正常永不触发；一旦断裂 (未来
+    // 改动破坏交接链) ，先落盘当前批、再按实际 seq 重开批——绝不按
+    // 推算下标去读错误槽位 (idx 定位公式的正确性前提，见 WAL 站
+    // [修改点5]) ，响亮失败不静默错位。
     // ------------------------------------------------------------------
-    uint64_t batch_first_seq = 0;   // 本批首 seq（仅 count>0 时有意义）
-    size_t   count = 0;             // 本批条数（0 = 批空）
+    uint64_t batch_first_seq = 0;   // 本批首 seq (仅 count>0 时有意义) 
+    size_t   count = 0;             // 本批条数 (0 = 批空) 
     uint64_t batch_start_ns = 0;
-    uint64_t batch_count = 0;       // 总批数（统计用，与上 count 区分）
+    uint64_t batch_count = 0;       // 总批数 (统计用，与上 count 区分) 
     uint64_t timeout_triggers = 0;
     uint64_t total_appended = 0;
     uint64_t placeholder_count = 0;
 
     // ------------------------------------------------------------------
     // [DC-4a] flushing_pended_batch 消费点直读槽位
-    // （原注释要点原样保留：槽位→磁盘单拷贝；槽位稳定性依据 [DC-2]
-    //  不变式——领先量 ≤16.4k ≪ 环容量 1M，批内最长滞留 50µs 远小于
-    //  覆盖周期；章校验失败或 len 非法一律占位写入，保证"每个 seq
-    //  恰好一条记录"的段内连续性；I-WAL 时序对照不变。）
-    // [SC-2] 批内 seq 按首条 + 下标还原（保险丝保证连续）。
+    //  (原注释要点原样保留：槽位→磁盘单拷贝；槽位稳定性依据 
+    // [DC-2] 不变式——领先量 ≤16.4k ≪ 环容量 1M，≤1000µs；
+    // 章校验失败或 len 非法一律占位写入，保证"每个 seq
+    // 恰好一条记录"的段内连续性；I-WAL 时序对照不变。) 
+    // [SC-2] 批内 seq 按首条 + 下标还原 (保险丝保证连续) 。
     // ------------------------------------------------------------------
     auto flushing_pended_batch = [&]() {
         PROBE_RECORD(PROBE_WAL_BATCH, count, batch_count);
@@ -624,7 +628,7 @@ void Broker::walAppendBranch() {
             uint32_t len = slot.len;
             uint8_t st = slot.fragState;
             if (slot.seq != seq || len > MAX_MSG_SIZE) {
-                LOG_WARN(1000, "[WAL] seq=%llu 槽位异常（slot.seq=%llu len=%u），按占位写入",
+                LOG_WARN(1000, "[WAL] seq=%llu 槽位异常 (slot.seq=%llu len=%u) ，按占位写入",
                          (unsigned long long)seq,
                          (unsigned long long)slot.seq,
                          (unsigned)slot.len);
@@ -640,11 +644,11 @@ void Broker::walAppendBranch() {
         ++batch_count;
     };
 
-    // ------------------ 主循环（结构与旧实现一致） ------------------
+    // ------------------ 主循环 (结构与旧实现一致)  ------------------
     while (wal_running_.load(std::memory_order_acquire)) {
         uint64_t seq;
         if (!wal_seq_queue_.pop(seq)) {
-            // 队列空：批龄检查 + 短自旋 + 让出 CPU（原逻辑不变）
+            // 队列空：批龄检查 + 短自旋 + 让出 CPU (原逻辑不变) 
             if (count > 0 && batch_start_ns != 0) {
                 uint64_t now = now_steady_ns();
                 // 超时强制落盘
@@ -666,7 +670,7 @@ void Broker::walAppendBranch() {
             batch_first_seq = seq;
             batch_start_ns = now_steady_ns();
         } else if (seq != batch_first_seq + count) {
-            LOG_ERROR(1000, "[WAL] 序号流断裂：期望 %llu 实得 %llu（保险丝：落盘当前批重开）",
+            LOG_ERROR(1000, "[WAL] 序号流断裂：期望 %llu 实得 %llu (保险丝：落盘当前批重开) ",
                       (unsigned long long)(batch_first_seq + count),
                       (unsigned long long)seq);
             flushing_pended_batch();   // 上一批按已验证的首条+下标安全落盘
@@ -678,8 +682,8 @@ void Broker::walAppendBranch() {
         if (count >= BATCH_SIZE) flushing_pended_batch();   // 量触发
     }
 
-    // ------------------ 排水（drain） ------------------
-    // 契约：writerLoop 先于本线程停止（析构次序：writer → wal），
+    // ------------------ 排水 (drain)  ------------------
+    // 契约：writerLoop 先于本线程停止 (析构次序：writer → wal) ，
     // writer 排水期间推入的序号全部在此落地，停机不丢已入队数据。
     uint64_t remaining = 0;
     uint64_t seq;
@@ -688,7 +692,7 @@ void Broker::walAppendBranch() {
             batch_first_seq = seq;
             batch_start_ns = now_steady_ns();
         } else if (seq != batch_first_seq + count) {
-            LOG_ERROR(1000, "[WAL] 排水期序号流断裂：期望 %llu 实得 %llu（保险丝：落盘当前批重开）",
+            LOG_ERROR(1000, "[WAL] 排水期序号流断裂：期望 %llu 实得 %llu (保险丝：落盘当前批重开) ",
                       (unsigned long long)(batch_first_seq + count),
                       (unsigned long long)seq);
             flushing_pended_batch();
@@ -700,7 +704,7 @@ void Broker::walAppendBranch() {
         ++remaining;
     }
     if (count > 0) flushing_pended_batch();
-    LOG_INFO("[WAL] 退出：排水 %llu 条 | 总追加 %llu | 总批次 %llu（量触发为主为健康）| "
+    LOG_INFO("[WAL] 退出：排水 %llu 条 | 总追加 %llu | 总批次 %llu (量触发为主为健康) | "
              "超时触发 %llu | 异常占位 %llu",
              (unsigned long long)remaining,
              (unsigned long long)total_appended,

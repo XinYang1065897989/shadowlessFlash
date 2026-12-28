@@ -46,7 +46,7 @@ struct Statistics {
     uint64_t totalUpgrades = 0;
     uint64_t totalDowngrades = 0;
 
-    // 业务层（ReliableConsumer）
+    // 业务层 (ReliableConsumer) 
     uint64_t maxBusinessConsumedSeq = 0;
     uint64_t totalDedupSkipped = 0;
     uint64_t totalProcessOk = 0;
@@ -109,14 +109,14 @@ struct Statistics {
 };
 
 // ============================================================
-// [RX-OBS] ThreadCpuMonitor —— 1Hz 每线程 CPU%（按线程名聚合）
-//   + 内核侧 UDP 丢包采样（/proc/net/udp drops、/proc/net/snmp RcvbufErrors）
+// [RX-OBS] ThreadCpuMonitor —— 1Hz 每线程 CPU% (按线程名聚合) 
+//   + 内核侧 UDP 丢包采样 (/proc/net/udp drops、/proc/net/snmp RcvbufErrors) 
 //   这是"哪个阶段饱和"的唯一权威信号；1Hz 读 ~20 个小文件，开销可忽略。
 // ============================================================
 #if defined(__linux__)
 class ThreadCpuMonitor {
 public:
-    // udp_port_lo/hi：监听该区间本地端口的内核丢包（<0 关闭）
+    // udp_port_lo/hi：监听该区间本地端口的内核丢包 (<0 关闭) 
     void start(uint32_t interval_ms = 1000, int udp_port_lo = -1, int udp_port_hi = -1) {
         interval_ms_ = interval_ms;
         port_lo_ = udp_port_lo; port_hi_ = udp_port_hi;
@@ -138,7 +138,8 @@ private:
         while ((de = ::readdir(d)) != nullptr) {
             if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
             char path[96];
-            ::snprintf(path, sizeof(path), "/proc/self/task/%s/stat", de->d_name);
+            // L141 (sample_once)  tid ≤ 10 位十进制；精度封顶消 -Wformat-truncation
+            ::snprintf(path, sizeof(path), "/proc/self/task/%.10s/stat", de->d_name);
             FILE* f = ::fopen(path, "r");
             if (!f) continue;
             char buf[512];
@@ -159,16 +160,57 @@ private:
         }
         ::closedir(d);
     }
-    // /proc/net/udp 最后一列是 drops；按本地端口区间过滤
+    // ============================================================
+    // [RX-NET] kernel UDP drops —— 按本进程 socket inode 过滤
+    // 原委：原按本地端口区间过滤 /proc/net/udp。而发送端 8 个 socket 的
+    // 【源端口】正是同一区间 (NetSender 构造里 bind(mcast_port+i)) ，
+    // 两进程同机 (loopback 测试模式) 时被一并计入：发送端 socket 的
+    // drops 以发送包速增长 (500k 实测 ≈625k/s ≈ 500k×40/32) ，形成
+    // 恒定假基线，三轮判读受扰——真实丢包只能"读数减基线"肉眼算。
+    // 旁证：同期 rcvbuf_errors=0/s，说明这批 drops 不走 rcvbuf-full
+    // 计数路径，但落在 sk_drops 列里——按 socket 归属过滤即可剔除。
+    // 原理：/proc/self/fd/* 的 readlink 为 "socket:[inode]"——取本进程
+    // 拥有的全部 socket inode 集合；/proc/net/udp 行 (第 10 列 inode) 
+    // 在集合内才累加 drops。端口区间保留为廉价预筛。
+    // 生命周期：本进程 UDP socket 仅构造期创建、进程存续期不变；
+    // fd 表每次调用重扫 (1Hz、~20 项) ，TCP 等动态 fd 增减也正确。
+    // 退化保护：fd 表读不到 (容器无 /proc 权限等) → own_inodes 为空
+    // → 回退端口过滤 (旧行为) 并在日志里标 FALLBACK，不静默报 0。
+    // ============================================================
     uint64_t read_udp_drops() {
         if (port_lo_ < 0) return 0;
+        // ---- ① 本进程 socket inode 集合 ----
+        std::vector<unsigned long> own_inodes;
+        own_inodes.reserve(32);
+        DIR* fd_dir = ::opendir("/proc/self/fd");
+        if (fd_dir) {
+            struct dirent* de;
+            char path[64];
+            char target[64];
+            while ((de = ::readdir(fd_dir)) != nullptr) {
+                if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+                // L191 (read_udp_drops)  fd 同理
+                ::snprintf(path, sizeof(path), "/proc/self/fd/%.10s", de->d_name);
+                const ssize_t n = ::readlink(path, target, sizeof(target) - 1);
+                if (n <= 0) continue;
+                target[n] = '\0';
+                if (::strncmp(target, "socket:[", 8) != 0) continue;
+                own_inodes.push_back(::strtoul(target + 8, nullptr, 10));
+            }
+            ::closedir(fd_dir);
+        }
+        std::sort(own_inodes.begin(), own_inodes.end());
+        const bool have_inodes = !own_inodes.empty();
+        inode_filter_ok_ = have_inodes;
+        // ---- ② /proc/net/udp：端口预筛 → inode 精筛 → 累加 drops ----
         FILE* f = ::fopen("/proc/net/udp", "r");
-        if (!f) return 0;
+        if (!f) { last_matched_ = 0; return 0; }
         char line[512];
         uint64_t sum = 0;
-        if (!::fgets(line, sizeof(line), f))   // 表头
-        {
-            ::fclose(f); 
+        size_t matched = 0;
+        if (!::fgets(line, sizeof(line), f)) { // 表头
+            ::fclose(f);
+            last_matched_ = 0;
             return 0;
         }
         while (::fgets(line, sizeof(line), f)) {
@@ -176,22 +218,33 @@ private:
             char* tok = ::strtok_r(line, " \t\r\n", &save);
             int idx = 0;
             uint64_t drops = 0;
-            bool match = false;
+            unsigned long inode = 0;
+            bool port_match = false;
+            // 列序 (按空白切分，tx:rx / tr:when 各为单 token) ：
+            //   sl(0) local_address(1) rem_address(2) st(3) tx:rx(4)
+            //   tr:when(5) retrnsmt(6) uid(7) timeout(8) inode(9)
+            //   ref(10) pointer(11) drops(12)
             while (tok) {
-                if (idx == 1) {   // local_address "XXXXXXXX:PORT"
+                if (idx == 1) { // local_address "XXXXXXXX:PORT"
                     const char* colon = ::strrchr(tok, ':');
                     if (colon) {
                         const unsigned port = (unsigned)::strtoul(colon + 1, nullptr, 16);
-                        match = (port >= (unsigned)port_lo_ && port <= (unsigned)port_hi_);
+                        port_match = (port >= (unsigned)port_lo_ && port <= (unsigned)port_hi_);
                     }
                 }
+                if (idx == 9) inode = ::strtoul(tok, nullptr, 10);
                 if (idx == 12) drops = ::strtoull(tok, nullptr, 10);
                 tok = ::strtok_r(nullptr, " \t\r\n", &save);
                 ++idx;
             }
-            if (match) sum += drops;
+            if (!port_match) continue;
+            // inode 精筛：非本进程 socket (同端口的发送端源 socket) 剔除
+            if (have_inodes && !std::binary_search(own_inodes.begin(), own_inodes.end(), inode)) continue;
+            sum += drops;
+            ++matched;
         }
         ::fclose(f);
+        last_matched_ = matched;
         return sum;
     }
     // /proc/net/snmp: "Udp:" 头行 + 值行，取 RcvbufErrors 列
@@ -222,6 +275,29 @@ private:
         ::fclose(f);
         return val;
     }
+    // ============================================================
+    // [RX-SOFTNET] /proc/net/softnet_stat 逐行之和 (backlog 丢 / 时间挤压) 
+    // 原委：loopback 下 1ms 级全流黑障 ([BLACKOUT-1MS]) 与流尾 28 块丢失
+    //  ([TAIL-DRAIN]) 发生时 socket 级计数全零——丢点在 socket 队列之前。
+    // backlog 溢出 (netdev_max_backlog，默认 1000/CPU) 计入第 2 列 dropped，
+    // 处理预算耗尽计入第 3 列 time_squeeze；两者皆非 → 内核更深处无
+    // 计数器的丢点。每 CPU 一行、11 个十六进制字段。
+    // ============================================================
+    uint64_t read_softnet(uint64_t& squeeze) {
+        squeeze = 0;
+        FILE* f = ::fopen("/proc/net/softnet_stat", "r");
+        if (!f) return 0;
+        char line[512];
+        uint64_t dropped = 0;
+        while (::fgets(line, sizeof(line), f)) {
+            unsigned long long processed = 0, d = 0, s = 0;
+            if (::sscanf(line, "%llx %llx %llx", &processed, &d, &s) < 3) continue;
+            dropped += d;
+            squeeze += s;
+        }
+        ::fclose(f);
+        return dropped;
+    }
 
     void run() {
         set_thread_name_self("cpu-mon");
@@ -230,6 +306,8 @@ private:
         sample_once(prev);
         uint64_t prev_drops = read_udp_drops();
         uint64_t prev_rbe   = read_snmp_rcvbuf_errors();
+        uint64_t prev_sq = 0;
+        uint64_t prev_soft = read_softnet(prev_sq);
         auto last = std::chrono::steady_clock::now();
         while (run_.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms_));
@@ -263,19 +341,28 @@ private:
             ::snprintf(buf, sizeof(buf), "| total=%.0f%%", total);
             line += buf;
             LOG_INFO("%s", line.c_str());
-            // [RX-NET] 内核侧丢包（WSL 下"软件不慢但吞吐低"的头号嫌疑）
+            // [RX-NET] 内核侧丢包 (WSL 下"软件不慢但吞吐低"的头号嫌疑) 
             const uint64_t drops = read_udp_drops();
-            const uint64_t rbe   = read_snmp_rcvbuf_errors();
+            const uint64_t rbe = read_snmp_rcvbuf_errors();
+            uint64_t sq = 0;
+            const uint64_t soft = read_softnet(sq);
             if (port_lo_ >= 0) {
-                LOG_INFO("[RX-NET] kernel_udp_drops=%llu/s rcvbuf_errors=%llu/s (ports %d..%d)",
-                         (unsigned long long)(drops >= prev_drops ? drops - prev_drops : 0),
-                         (unsigned long long)(rbe >= prev_rbe ? rbe - prev_rbe : 0),
-                         port_lo_, port_hi_);
+                // rcvbuf_errors 来自 /proc/net/snmp (系统级) ：loopback 测试模式下发送端源
+                // socket 收到自身组播回环副本并丢弃，形成 ≈发送包速 的恒定基线 (≈625k/s
+                // @500k) ；判读一律用 kernel_udp_drops (已按本进程 inode 过滤) 。
+                LOG_INFO("[RX-NET] kernel_udp_drops=%llu/s rcvbuf_errors=%llu/s(系统级,含回环基线) (ports %d..%d, own_sockets=%zu%s)",
+                    (unsigned long long)(drops >= prev_drops ? drops - prev_drops : 0),
+                    (unsigned long long)(rbe >= prev_rbe ? rbe - prev_rbe : 0),
+                    port_lo_, port_hi_, last_matched_, inode_filter_ok_ ? "" : " FALLBACK");
+                // [RX-SOFTNET] backlog 丢/挤每秒增量 (见 read_softnet 注释) 
+                LOG_INFO("[RX-SOFTNET] backlog_dropped=%llu/s time_squeeze=%llu/s",
+                    (unsigned long long)(soft >= prev_soft ? soft - prev_soft : 0),
+                    (unsigned long long)(sq >= prev_sq ? sq - prev_sq : 0));
             }
-
-            prev_drops = drops; 
+            prev_drops = drops;
             prev_rbe = rbe;
-
+            prev_soft = soft;
+            prev_sq = sq;
             // [RX-LAT] 三个直方图的 1s 差分；全零则整行跳过，不刷屏
             {
                 const auto bl = probe_lat(LAT_CONS_BACKLOG).delta();
@@ -306,7 +393,10 @@ private:
     std::thread th_;
     std::atomic<bool> run_{false};
     uint32_t interval_ms_ = 1000;
-    int port_lo_ = -1, port_hi_ = -1;
+    int port_lo_ = -1,
+        port_hi_ = -1;
     size_t col_ = 0;
+    size_t last_matched_ = 0;      // [RX-NET] 本次采样命中的本进程 socket 行数 (应为 NET_UDP_RX_LANES) 
+    bool inode_filter_ok_ = false; // [RX-NET] inode 过滤是否生效 (false = 回退端口过滤) 
 };
 #endif // __linux__

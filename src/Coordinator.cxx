@@ -110,7 +110,7 @@ void ShardContext::agent_loop() {
 RootCoordinator::RootCoordinator(size_t num_consumers, MultiTierRingBuffer* ring)
     : ring_(ring), num_consumers_(num_consumers), running_(false) {
 
-    // 1. 分配 ConsumerSlot 数组（64 字节对齐）
+    // 1. 分配 ConsumerSlot 数组 (64 字节对齐) 
     void* raw = ::aligned_alloc(alignof(ConsumerSlot),
                                  num_consumers * sizeof(ConsumerSlot));
     if (!raw) {
@@ -133,7 +133,7 @@ RootCoordinator::RootCoordinator(size_t num_consumers, MultiTierRingBuffer* ring
     // ★ 修复：shard 数不应该超过 consumer 数。
     //   原实现 min(num_cores, 8) 在单 consumer 场景会启动 8 个 shard，
     //   16 个 dispatcher/agent 线程挤占 CorePlanner 的 domain 内核心，
-    //   导致 4 个 udpRecvLoop 有 2 个拿不到核（unbound）。
+    //   导致 4 个 UDPSwiftRXLane 有 2 个拿不到核 (unbound) 。
     //   改成按 consumer 数，单 consumer → 1 shard → 2 线程，释放 14 核。
     size_t num_shards = std::min<size_t>(num_consumers_, 8);
     if (num_shards == 0) num_shards = 1;
@@ -263,7 +263,7 @@ void RootCoordinator::notify_commit() {
 }
 
 void RootCoordinator::root_loop() {
-    pin_thread_to_core(0);
+    pin_thread_to_core(ROOT_LOOP_PIN_CORE);
     uint64_t last_epoch = 0;
 
     while (running_.load(std::memory_order_relaxed)) {
@@ -298,7 +298,7 @@ ConsumerSlot& RootCoordinator::getSlot(uint32_t consumer_id) {
 
 size_t RootCoordinator::getShardId(uint32_t consumer_id) const {
     // 分片区间是连续等分的，可以直接算
-    // 但如果分片数较少（≤8），线性搜索成本也可接受
+    // 但如果分片数较少 (≤8) ，线性搜索成本也可接受
     for (size_t i = 0; i < shards_.size(); ++i) {
         if (consumer_id >= shards_[i]->start_slot_idx_ &&
             consumer_id < shards_[i]->end_slot_idx_) {

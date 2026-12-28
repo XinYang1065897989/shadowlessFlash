@@ -7,7 +7,7 @@
 #include <thread>
 #include <algorithm>
 #include <errno.h>
-// [MODIFIED] P1-3: pwritev 需要 sys/uio.h（仅 Linux 路径使用）
+// [MODIFIED] P1-3: pwritev 需要 sys/uio.h (仅 Linux 路径使用) 
 #if !defined(_WIN32) && !defined(_WIN64)
   #include <sys/uio.h>
 #endif
@@ -65,7 +65,7 @@ WAL::WAL(const std::string& path, Mode mode, size_t segment_size_mb)
 }
 
 WAL::~WAL() {
-    // [DIAG-LOC] 退出前输出重传查找分布（六个桶）
+    // [DIAG-LOC] 退出前输出重传查找分布 (六个桶) 
     loc_diag_.dump();
 
     running_.store(false);
@@ -73,7 +73,7 @@ WAL::~WAL() {
     if (fsync_thread_.joinable()) fsync_thread_.join();
     if (recycle_thread_.joinable()) recycle_thread_.join();
 
-    // [修改点11] 优雅退出清理全部段文件（窗口段 + 池中段）。
+    // [修改点11] 优雅退出清理全部段文件 (窗口段 + 池中段) 。
     // 原委：当前系统没有重启 replay 语义，保留文件只会跨运行泄漏磁盘。
     // ⚠ 语义决策点：若未来引入"重启恢复"，此处要改为保留窗口段、只清池。
     std::vector<std::shared_ptr<WALSegment>> all;
@@ -86,12 +86,12 @@ WAL::~WAL() {
     std::vector<std::string> names;
     for (auto& s : all) names.push_back(s->filename);
     // [补] 释放活动段缓存持有的最后一份引用，确保所有句柄在删文件前关闭
-    // （Windows 不允许删除仍打开的文件；Linux 也保持顺序一致）
+    //  (Windows 不允许删除仍打开的文件；Linux 也保持顺序一致) 
     std::atomic_store(&active_cache_, std::shared_ptr<WALSegment>());
     all.clear();  // 析构：munmap + close
     for (auto& n : names) ::remove(n.c_str());
     // 注：崩溃残留的旧段文件本函数管不到，可选在 WAL 构造时按
-    // base_path_ 前缀清扫一次（当前无恢复语义，清扫是安全的）。
+    // base_path_ 前缀清扫一次 (当前无恢复语义，清扫是安全的) 。
 }
 
 // ============================================================
@@ -270,7 +270,7 @@ void WAL::replay(uint64_t begin,
     std::shared_ptr<WALSegment> seg = findSegmentBySeq(begin);
 
     if (!seg) {
-        // begin 已被回收/超出范围：属预期（重传晚到），不再 fallback 到
+        // begin 已被回收/超出范围：属预期 (重传晚到) ，不再 fallback 到
         // 活动段——旧 fallback 会把 begin 映射进错误段的索引区间。
         LOG_DEBUG(1000, "replay: begin=%llu 不在保留范围内", (unsigned long long)begin);
         return;
@@ -281,7 +281,7 @@ void WAL::replay(uint64_t begin,
 
     // ---- 计算遍历范围 ----
     // [FIX-BUG] 与 payloadInfo/getRecordLocation 同构：
-    // 直查 + 头校验 + 二分回退（locateRecordIndex），不再假设段内占位连续。
+    // 直查 + 头校验 + 二分回退 (locateRecordIndex) ，不再假设段内占位连续。
     // begin == start_seq 时 idx=0 直查也成立，走同一入口减少分支。
     uint64_t start_idx = 0;
     if (!locateRecordIndex(seg, begin, start_idx)) {
@@ -474,7 +474,7 @@ bool WAL::getRecordLocation(uint64_t seq,
     if (!seg) {
         // [DIAG-LOC] 出口1：段范围不覆盖。
         // min_read_seq_ 一并列出：若 NO_SEG 主导且 seq < min_read_seq_，
-        // 判决是"回收超前于空洞"（消费水位失真），去追 updateMinReadSeq 调用方；
+        // 判决是"回收超前于空洞" (消费水位失真) ，去追 updateMinReadSeq 调用方；
         // 若 seq >> min_read_seq_ 仍 NO_SEG，则是段范围链本身断裂。
         loc_diag_.miss_no_segment.fetch_add(1, std::memory_order_relaxed);
         const uint64_t c = loc_diag_.ns_sample.fetch_add(1, std::memory_order_relaxed);
@@ -494,8 +494,8 @@ bool WAL::getRecordLocation(uint64_t seq,
 
     uint64_t idx = 0;
     if (!locateRecordIndex(seg, seq, idx)) {
-        // [DIAG-LOC] 出口2：段在、但段内查不到（直查+二分都 miss）
-        // → 段内 seq 跳号：这条 seq 从未被 append（发送端主动丢弃）
+        // [DIAG-LOC] 出口2：段在、但段内查不到 (直查+二分都 miss) 
+        // → 段内 seq 跳号：这条 seq 从未被 append (发送端主动丢弃) 
         loc_diag_.miss_index.fetch_add(1, std::memory_order_relaxed);
         const uint64_t c = loc_diag_.ix_sample.fetch_add(1, std::memory_order_relaxed);
         if (c < 10 || c % 100000 == 0) {
@@ -585,7 +585,7 @@ bool WAL::getRecordLocation(uint64_t seq,
     uint64_t seq_read;
     memcpy(&seq_read, header, 8);
     if (seq_read != seq) {
-        // [DIAG-LOC] 出口3：头校验不符（布局错位类）
+        // [DIAG-LOC] 出口3：头校验不符 (布局错位类) 
         loc_diag_.miss_mismatch.fetch_add(1, std::memory_order_relaxed);
         LOG_ERROR("seq 不匹配: 请求=%llu, 读到=%llu",
                   (unsigned long long)seq, (unsigned long long)seq_read);
@@ -597,12 +597,11 @@ bool WAL::getRecordLocation(uint64_t seq,
     memcpy(&crc, header + 12, 4);
     const uint32_t len = packedLen & WAL_LEN_MASK;
     if (len > MAX_MSG_SIZE) {
-        // [DIAG-LOC] 记录头损坏（len 越界），语义上不是 IO 失败，单列一桶
+        // [DIAG-LOC] 记录头损坏 (len 越界) ，语义上不是 IO 失败，单列一桶
         loc_diag_.miss_len_corrupt.fetch_add(1, std::memory_order_relaxed);
         LOG_ERROR("len=%u 超出 MAX_MSG_SIZE seq=%llu", len, (unsigned long long)seq);
         return false;
     }
-
     // [DIAG-LOC] 成功路径：区分"真数据"与"占位记录"
     loc_diag_.hit.fetch_add(1, std::memory_order_relaxed);
     if (len == 0) {
@@ -632,7 +631,7 @@ bool WAL::probeRetransmitHit(uint64_t seq, ProbeReport& r) {
     r = ProbeReport{};
     r.seq = seq;
 
-    // ---- ① 段定位 + 全局快照（锁内只做拷贝） ----
+    // ---- ① 段定位 + 全局快照 (锁内只做拷贝)  ----
     std::shared_ptr<WALSegment> seg;
     {
         std::lock_guard<std::mutex> lk(segments_mu_);
@@ -641,10 +640,10 @@ bool WAL::probeRetransmitHit(uint64_t seq, ProbeReport& r) {
             r.first_start_seq = segments_.front()->start_seq;
             r.last_end_seq = segments_.back()->end_seq.load(std::memory_order_acquire);
         }
-        // start_seq 升序线性扫（诊断冷路径，不做二分）：
+        // start_seq 升序线性扫 (诊断冷路径，不做二分) ：
         // 取最后一个 start_seq <= seq 的段为候选
         // 【新增】只按 start_seq 取段、不校验 end 覆盖：段间缝隙的 seq 会落到
-        // 【新增】前一段身上，最终分类为 FALSE_INDEX（真实路径记 NO_SEG）——
+        // 【新增】前一段身上，最终分类为 FALSE_INDEX (真实路径记 NO_SEG) ——
         // 【新增】断面里 seg range 与 seq 对比即可分辨缝隙。
         for (auto& s : segments_) {
             if (seq >= s->start_seq) { seg = s; } else { break; }
@@ -673,10 +672,10 @@ bool WAL::probeRetransmitHit(uint64_t seq, ProbeReport& r) {
         return false;
     }
     if (seq > r.last_end_seq) {
-        r.cls = ProbeClass::PROBE_MISS_AHEAD;     // 真未命中：尚未追加（接收端超前请求）
+        r.cls = ProbeClass::PROBE_MISS_AHEAD;     // 真未命中：尚未追加 (接收端超前请求) 
         return false;
     }
-    // 走到这里 seq ≥ first_start 必有候选段（首段即覆盖），seg 恒非空
+    // 走到这里 seq ≥ first_start 必有候选段 (首段即覆盖) ，seg 恒非空
 
     // ---- ④ 网格直查读回：错位在这一行现形 ----
     if (seq - r.seg_start_seq < r.seg_written) {
@@ -687,17 +686,17 @@ bool WAL::probeRetransmitHit(uint64_t seq, ProbeReport& r) {
         }
     }
 
-    // ---- ⑤ 定位：与真实服务路径同一函数（防诊断逻辑漂移） ----
+    // ---- ⑤ 定位：与真实服务路径同一函数 (防诊断逻辑漂移)  ----
     uint64_t idx = 0;
     if (!locateRecordIndex(seg, seq, idx)) {
         r.cls = ProbeClass::PROBE_FALSE_INDEX;    // 假未命中
-        // 断面已带根因旁证：append_failures>0 → 写入时丢（真丢）；
-        // =0 且 grid_direct_seq 错位 → 网格/段账本 bug（假丢）
+        // 断面已带根因旁证：append_failures>0 → 写入时丢 (真丢) ；
+        // =0 且 grid_direct_seq 错位 → 网格/段账本 bug (假丢) 
         return false;
     }
     r.grid_final_idx = static_cast<int64_t>(idx);
 
-    // ---- ⑥ 终审交给 getRecordLocation 本尊（不写第二套读取逻辑） ----
+    // ---- ⑥ 终审交给 getRecordLocation 本尊 (不写第二套读取逻辑)  ----
     // 注意副作用：本尊会计入 loc_diag_ —— 探针复跑给同一事件多计一次。
     // 限流 1 次/秒/fd，污染可忽略；读 [DIAG-LOC] 计数时知悉即可。
     // 若未来要求计数纯净，再给 getRecordLocation 加不计数的诊断旁路开关。
@@ -744,7 +743,7 @@ void WAL::createNewSegment() {
     uint64_t new_start = segments_.empty()
         ? 0 : segments_.back()->end_seq.load(std::memory_order_acquire) + 1;
 
-    // [修改点7] 优先从池里取段对象（fd/mmap 保活，省去 open/mmap/页表建立）
+    // [修改点7] 优先从池里取段对象 (fd/mmap 保活，省去 open/mmap/页表建立) 
     std::shared_ptr<WALSegment> seg;
     bool reused = false;
 #if !defined(_WIN32) && !defined(_WIN64)
@@ -775,7 +774,7 @@ void WAL::createNewSegment() {
         //     fd 与 mmap 指向 inode 不受影响，io_fd 也继续有效；
         //  b) 截断到 0 再扩回段大小，等价于 O_TRUNC 重建。
         //     必须做：pwritev 模式依赖"未写尾部读回零"的 POSIX 保证
-        //     （P1-3 优化去掉了显式写零），复用文件不重置会残留上一轮数据。
+        //      (P1-3 优化去掉了显式写零) ，复用文件不重置会残留上一轮数据。
         //     mmap 保持有效：截断丢弃旧页，扩回后访问缺页得到零页。
         //     此刻段尚未发布、use_count==1，无并发访问，安全。
         if (::rename(seg->filename.c_str(), filename) != 0) {
@@ -810,7 +809,7 @@ void WAL::createNewSegment() {
     }
 
     if (!reused) {
-        // ---- 新建路径（与原实现一致）----
+        // ---- 新建路径 (与原实现一致) ----
         seg->filename = filename;
 #if defined(_WIN32) || defined(_WIN64)
         seg->file_handle = CreateFileA(filename,
@@ -861,7 +860,7 @@ void WAL::createNewSegment() {
         }
     }
 
-    // ---- 写段头（与原实现一致）----
+    // ---- 写段头 (与原实现一致) ----
     SegmentHeader hdr;
     hdr.start_seq = seg->start_seq;
     hdr.end_seq = 0;
@@ -902,7 +901,7 @@ std::shared_ptr<WALSegment> WAL::getActiveSegment() {
 
 std::shared_ptr<WALSegment> WAL::findSegmentBySeq(uint64_t seq) {
     std::lock_guard<std::mutex> lk(segments_mu_);
-    // [修改点2] 段按 start_seq 升序（首尾相接追加），线性扫改二分。
+    // [修改点2] 段按 start_seq 升序 (首尾相接追加) ，线性扫改二分。
     // 重传路径每条记录都调它。
     auto it = std::upper_bound(segments_.begin(), segments_.end(), seq,
         [](uint64_t s, const std::shared_ptr<WALSegment>& seg) {
@@ -1109,7 +1108,7 @@ bool WAL::locateRecordIndex(const std::shared_ptr<WALSegment>& seg,
         }
     }
 
-    // [修改点6] 回退：段内记录 seq 严格递增（单写者按序追加），二分查找。
+    // [修改点6] 回退：段内记录 seq 严格递增 (单写者按序追加) ，二分查找。
     // mmap 模式约 18 次内存读，代价可忽略。
     LOG_WARN(1000, "WAL 段 %u 连续性被破坏，seq=%llu 走二分回退",
              seg->id, (unsigned long long)seq);
@@ -1122,4 +1121,206 @@ bool WAL::locateRecordIndex(const std::shared_ptr<WALSegment>& seg,
         if (s < seq) lo = mid + 1; else hi = mid;
     }
     return false;
+}
+
+// ============================================================
+// [WAL-SERVE-BATCH] locateLowerBoundIdx —— 段内下界定位
+// 直查命中 (stored==seq) → 直接返回；否则二分第一个 stored_seq >= seq。
+// ============================================================
+bool WAL::locateLowerBoundIdx(const std::shared_ptr<WALSegment>& seg, uint64_t seq, uint64_t& out_idx) {
+    const uint64_t written = (seg->file_size.load(std::memory_order_acquire) - sizeof(SegmentHeader)) / RECORD_SIZE;
+    out_idx = written;
+    if (written == 0) return true;
+    // 快路径：直查槽位命中 (占位方案下绝大多数一次命中) 
+    if (seq >= seg->start_seq) {
+        const uint64_t direct = seq - seg->start_seq;   // seq < start_seq 时下溢为大数，被挡住
+        if (direct < written) {
+            uint64_t s = 0;
+            if (!readSeqAt(*seg, direct, s)) return false;
+            if (s == seq) { out_idx = direct; return true; }
+        }
+    }
+    // 二分下界：段内记录 seq 严格递增 (单写者按序追加) 
+    uint64_t lo = 0, hi = written;   // [lo, hi)
+    while (lo < hi) {
+        const uint64_t mid = lo + (hi - lo) / 2;
+        uint64_t s = 0;
+        if (!readSeqAt(*seg, mid, s)) return false;
+        if (s < seq) lo = mid + 1; else hi = mid;
+    }
+    out_idx = lo;
+    return true;
+}
+
+// ============================================================
+// [WAL-SERVE-BATCH] ensureIoFd —— 惰性打开只读 fd (FWRITE 模式) 
+// 与 getRecordLocation 内联版本同逻辑；getRecordLocation 保持原样
+// 不动 (probeRetransmitHit 仍在用) ，此处只服务批路径。
+// ============================================================
+int WAL::ensureIoFd(const std::shared_ptr<WALSegment>& seg) {
+    std::lock_guard<std::mutex> lk(seg->io_fd_mu);
+    if (seg->io_fd != -1) return seg->io_fd;
+#if defined(_WIN32) || defined(_WIN64)
+    HANDLE h = CreateFileA(seg->filename.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        loc_diag_.miss_io.fetch_add(1, std::memory_order_relaxed);
+        LOG_ERROR_SYS("打开文件失败 file=%s", seg->filename.c_str());
+        return -1;
+    }
+    seg->io_fd = ::_open_osfhandle((intptr_t)h, _O_RDONLY);
+    if (seg->io_fd == -1) {
+        CloseHandle(h);
+        loc_diag_.miss_io.fetch_add(1, std::memory_order_relaxed);
+        LOG_ERROR_SYS("转换句柄失败 file=%s", seg->filename.c_str());
+        return -1;
+    }
+#else
+    seg->io_fd = ::open(seg->filename.c_str(), O_RDONLY);
+    if (seg->io_fd < 0) {
+        loc_diag_.miss_io.fetch_add(1, std::memory_order_relaxed);
+        LOG_ERROR_SYS("打开文件失败 file=%s", seg->filename.c_str());
+        return -1;
+    }
+#endif
+    return seg->io_fd;
+}
+
+// ============================================================
+// [WAL-SERVE-BATCH] serveRangeBatch —— 批量服务 [b, e)
+// 流程 ("每轮至少推进一个 seq"是设计不变量，见 ★) ：
+//   ① findSegmentBySeq(cur) (一次锁) → 无段：洞 + ++cur (出窗口/未写入) 
+//   ② locateLowerBoundIdx → 游走起点 (cur 本身可以是洞) 
+//   ③ 按块遍历：MMAP 直接映射游走 (零 syscall) ；FWRITE 一块一次 pread
+//      每槽：stored > cur → [cur, stored) 全部上报洞；stored == cur → on_item
+//   ④ 段游走耗尽仍无推进 (cur 是段尾跳号) → 洞 + ++cur (★ 防死循环) 
+// 并发安全：只读 slots < written (file_size.store 在写入完成之后，
+// acquire 读到即代表记录已完整) ；mmap 只读遍历与 append 的 memcpy
+// 不相交；段生命周期由 shared_ptr 钉住 (与 recycleLoop use_count==1
+// 退役检查同一机制) 。
+// ============================================================
+WAL::BatchServeStats WAL::serveRangeBatch(uint64_t b, uint64_t e,
+                                          const BatchItemCb& on_item,
+                                          const BatchHoleCb& on_hole) {
+    BatchServeStats st;
+    loc_diag_.serve_calls.fetch_add(1, std::memory_order_relaxed);
+    if (b >= e) return st;
+    // FWRITE 批缓冲：线程本地惰性分配 (MMAP 生产模式不触碰) 
+    static thread_local std::vector<uint8_t> t_chunk;
+    if (mode_ != MODE_MMAP &&
+        t_chunk.size() < static_cast<size_t>(SERVE_CHUNK_RECORDS * RECORD_SIZE)) {
+        t_chunk.resize(static_cast<size_t>(SERVE_CHUNK_RECORDS * RECORD_SIZE));
+    }
+    uint64_t cur = b;
+    while (cur < e && !st.stopped) {
+        std::shared_ptr<WALSegment> seg = findSegmentBySeq(cur);
+        if (!seg) {
+            // 出窗口 (已回收) 或尚未写入：与逐条路径 NO_SEGMENT 同语义
+            loc_diag_.miss_no_segment.fetch_add(1, std::memory_order_relaxed);
+            ++st.holes;
+            if (!on_hole(cur)) { st.stopped = true; break; }
+            ++cur;
+            continue;
+        }
+        const uint64_t before = cur;
+        uint64_t idx = 0;
+        if (!locateLowerBoundIdx(seg, cur, idx)) {
+            // 段内定位 IO 失败 (罕见) ：按洞推进，保证前进
+            loc_diag_.miss_io.fetch_add(1, std::memory_order_relaxed);
+            ++st.holes;
+            if (!on_hole(cur)) { st.stopped = true; break; }
+            ++cur;
+            continue;
+        }
+        const uint64_t written =
+            (seg->file_size.load(std::memory_order_acquire) - sizeof(SegmentHeader)) / RECORD_SIZE;
+        // ---- 段内分块游走 ----
+        while (idx < written && cur < e && !st.stopped) {
+            const uint64_t chunk_end = std::min(written, idx + SERVE_CHUNK_RECORDS);
+            const uint8_t* base = nullptr;      // 本块记录数据基址
+            uint64_t base_idx = 0;               // base 对应的槽位 (MMAP=0；FWRITE=idx) 
+            uint64_t valid_end = chunk_end;      // 实际可读到的槽位 (FWRITE 短读时 < chunk_end) 
+            if (mode_ == MODE_MMAP) {
+                if (!seg->mapped_base) {
+                    // 防御：locateLowerBoundIdx 已挡住此情形 (readSeqAt 查基址) 
+                    loc_diag_.miss_io.fetch_add(1, std::memory_order_relaxed);
+                    LOG_ERROR("mmap 基址为空，段 %u 批读放弃", seg->id);
+                    break;   // 跳出内层 → 外层 ★ 洞推进
+                }
+                base = reinterpret_cast<const uint8_t*>(seg->mapped_base) + sizeof(SegmentHeader);
+                base_idx = 0;
+            } else {
+                int fd = ensureIoFd(seg);
+                if (fd < 0) {
+                    ++st.holes;
+                    if (!on_hole(cur)) { st.stopped = true; break; }
+                    ++cur;
+                    break;   // cur 已推进，外层重新定位
+                }
+                const uint64_t byte_off = sizeof(SegmentHeader) + idx * RECORD_SIZE;
+                const size_t want = static_cast<size_t>(chunk_end - idx) * RECORD_SIZE;
+                const ssize_t n = ::pread(fd, t_chunk.data(), want, static_cast<off_t>(byte_off));
+                if (n <= 0) {
+                    LOG_ERROR_SYS("批读失败 seg=%u idx=%llu 期望 %zu 实际 %zd",
+                                  seg->id, (unsigned long long)idx, want, n);
+                    ++st.holes;
+                    if (!on_hole(cur)) { st.stopped = true; break; }
+                    ++cur;
+                    break;
+                }
+                loc_diag_.serve_chunks.fetch_add(1, std::memory_order_relaxed);
+                base = t_chunk.data();
+                base_idx = idx;
+                valid_end = idx + static_cast<uint64_t>(n) / RECORD_SIZE;   // 短读尾部按洞处理
+            }
+            for (uint64_t i = idx; i < valid_end && cur < e && !st.stopped; ++i) {
+                const uint8_t* rec = base + static_cast<size_t>(i - base_idx) * RECORD_SIZE;
+                uint64_t stored = 0;
+                std::memcpy(&stored, rec, 8);
+                if (stored < cur) continue;   // 防御：下界保证不应发生
+                // ---- 槽位跳号：[cur, stored) 是从未 append 的 seq → 洞 ----
+                while (stored > cur && cur < e && !st.stopped) {
+                    loc_diag_.miss_index.fetch_add(1, std::memory_order_relaxed);
+                    ++st.holes;
+                    if (!on_hole(cur)) { st.stopped = true; break; }
+                    ++cur;
+                }
+                if (st.stopped || cur >= e) break;
+                // ---- 真实记录：解析头 ----
+                uint32_t packedLen = 0, crc = 0;
+                std::memcpy(&packedLen, rec + 8, 4);
+                std::memcpy(&crc, rec + 12, 4);
+                const uint32_t len = packedLen & WAL_LEN_MASK;   // [D] 必须掩码
+                if (len > MAX_MSG_SIZE) {
+                    loc_diag_.miss_len_corrupt.fetch_add(1, std::memory_order_relaxed);
+                    LOG_ERROR("len=%u 超出 MAX_MSG_SIZE seq=%llu (批读) ",
+                              len, (unsigned long long)cur);
+                    ++st.holes;
+                    if (!on_hole(cur)) { st.stopped = true; break; }
+                    ++cur;
+                    continue;
+                }
+                const uint8_t frag = static_cast<uint8_t>(packedLen >> WAL_STATE_SHIFT);
+                loc_diag_.hit.fetch_add(1, std::memory_order_relaxed);
+                if (len == 0) loc_diag_.hit_placeholder.fetch_add(1, std::memory_order_relaxed);
+                // RETRY：调用方的令牌等待 (回调内 sleep) ，调用方保证终止
+                BatchCtl ctl;
+                do {
+                    ctl = on_item(cur, rec + 16, len, frag, crc);
+                } while (ctl == BatchCtl::RETRY);
+                if (ctl == BatchCtl::STOP) { st.stopped = true; break; }
+                ++st.items;
+                cur = stored + 1;
+            }
+            idx = chunk_end;   // 下一块 (短读尾部由下一块重读或 ★ 洞推进兜底) 
+        }
+        // ---- ★ 段游走耗尽仍无推进：cur 是段尾跳号 (从未 append) → 洞 + 推进 ----
+        if (cur == before && !st.stopped) {
+            loc_diag_.miss_index.fetch_add(1, std::memory_order_relaxed);
+            ++st.holes;
+            if (!on_hole(cur)) { st.stopped = true; }
+            else { ++cur; }
+        }
+    }
+    return st;
 }

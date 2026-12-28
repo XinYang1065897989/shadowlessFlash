@@ -20,7 +20,7 @@
 #include "MultiTierRingBuffer.h"
 #include "Probe.h"
 
-// 全局唤醒版本号（定义在 Coordinator.cxx）
+// 全局唤醒版本号 (定义在 Coordinator.cxx) 
 extern std::atomic<uint64_t> g_wake_version;
 
 // ============================================================
@@ -34,7 +34,7 @@ struct alignas(64) PerConsumerCtx {
 static_assert(sizeof(PerConsumerCtx) <= 64, "PerConsumerCtx should fit one cache line");
 
 // ============================================================
-// ShardContext —— 每个分片的上下文（不可复制，不可移动）
+// ShardContext —— 每个分片的上下文 (不可复制，不可移动) 
 //   每个分片由 dispatcher + agent 两个线程协作：
 //     - dispatcher: 扫描本分片消费者的 target_seq，推入 L1 队列
 //     - agent:      从 L1 取出 consumer_id，精准唤醒对应的 per_epoch
@@ -76,6 +76,7 @@ struct ShardContext {
           slots_base_(slots), 
           ring_(ring),
           running_(false),
+          agent_running_(false), 
           consumer_ctx_lookup_(lookup) {}
 
     ShardContext(const ShardContext&) = delete;
@@ -179,7 +180,7 @@ private:
 // ============================================================
 // TierManager —— 每个 Subscriber 专属的层级管理器
 //   职责：监测 lag 变化，维护 current_tier_
-//   特点：事件驱动（层级切换时 notify）+ 超时托底
+//   特点：事件驱动 (层级切换时 notify) + 超时托底
 // ============================================================
 class TierManager {
 public:
@@ -197,7 +198,7 @@ public:
     void start();
     void stop();
 
-    // Subscriber 在层级切换时调用（不是每次消费都调用）
+    // Subscriber 在层级切换时调用 (不是每次消费都调用) 
     void notify();
 
     size_t current_tier() const;

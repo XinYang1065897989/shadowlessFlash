@@ -5,7 +5,7 @@
 //   Linux:   sendfile(2)
 //   macOS:   sendfile(2)
 //   Windows: TransmitFile
-//   其他:    pread + send（回退）
+//   其他:    pread + send (回退) 
 
 #include <cstddef>
 #include <cstdint>

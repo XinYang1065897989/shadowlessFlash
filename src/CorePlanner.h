@@ -18,7 +18,7 @@
 //   池化角色整池共享 N 核。
 // ============================================================
 enum class CoreRole {
-    // ---- 独占角色（每个实例 1 核） ----
+    // ---- 独占角色 (每个实例 1 核)  ----
     PUBLISHER,          // 优先级 100
     UDP_RECV,           // 90
     COMMITTER,          // 90
@@ -31,13 +31,13 @@ enum class CoreRole {
     DISPATCHER,         // 70
     CONSUMER,           // 60
 
-    // ---- 池化角色（整池共享 N 核） ----
+    // ---- 池化角色 (整池共享 N 核)  ----
     ENCODER_POOL,       // 50
     DECODE_POOL,        // 40
     BACKGROUND_POOL,    // 30
     TCP_RETRANS_POOL,   // [P1-4] 发送端 TCP 重传 worker 池
 
-    NONE,               // 0（不绑）
+    NONE,               // 0 (不绑) 
 };
 
 const char* roleName(CoreRole role);
@@ -52,7 +52,7 @@ int         rolePriority(CoreRole role);
 //   避免两个关键角色共享同一个物理核。
 //
 // 关键不变量：
-//   - 同一个 tag 重复调用 acquire* 返回同一结果（幂等）
+//   - 同一个 tag 重复调用 acquire* 返回同一结果 (幂等) 
 //   - 池化角色按 role 缓存，避免多实例撞核
 //   - 资源不足时低优先级角色退化为不绑，不会崩溃
 // ============================================================
@@ -76,9 +76,9 @@ public:
     void initDefault();
 
     // ============================================================
-    // [D1-1] parseCpuList 提升为公开静态接口（原在 .cxx 匿名命名空间）
-    // 原委：物理核域分割（[D1]）需要两个 main 把环境变量
-    // （如 TX_CORE_DOMAIN="1-6,16-22"）解析成 cfg.domain_cores。
+    // [D1-1] parseCpuList 提升为公开静态接口 (原在 .cxx 匿名命名空间) 
+    // 原委：物理核域分割 ([D1]) 需要两个 main 把环境变量
+    //  (如 TX_CORE_DOMAIN="1-6,16-22") 解析成 cfg.domain_cores。
     // 解析逻辑 CorePlanner.cxx 里本来就有，但藏在匿名命名空间，
     // 外部拿不到——机制存在、接口未开，等于没有。
     // 原理：纯函数、无状态，移出匿名命名空间不改变任何行为与性能；
@@ -89,8 +89,8 @@ public:
     // 独占角色：返回分配到的逻辑核编号；-1 = 未绑定
     int acquireExclusive(CoreRole role, const std::string& tag);
 
-    // ★ FIX (F3): 独占整个物理核（含 SMT 兄弟核）。
-    // 用于必须独占物理核的角色（如 UDP_RECV），避免兄弟核
+    // ★ FIX (F3): 独占整个物理核 (含 SMT 兄弟核) 。
+    // 用于必须独占物理核的角色 (如 UDP_RECV) ，避免兄弟核
     // 被其它角色占用导致流水线争抢。
     // 返回值：物理核的主逻辑核编号；-1 = 失败。
     // 成功后，物理核的所有逻辑核都标记为 used。
@@ -99,7 +99,7 @@ public:
     // 池化角色：返回一组逻辑核编号；空 = 未绑定
     std::vector<int> acquirePool(CoreRole role, const std::string& tag);
 
-    // 归还（用于动态创建的线程）
+    // 归还 (用于动态创建的线程) 
     void release(CoreRole role, const std::string& tag);
 
     // 查询：给定角色当前还能分配多少核

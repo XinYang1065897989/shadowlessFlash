@@ -14,9 +14,9 @@
 
 // ============================================================
 // [TEST] 消息 payload 长度
-//   默认 128 字节（贴近常见业务消息：日志、JSON、事件）
+//   默认 128 字节 (贴近常见业务消息：日志、JSON、事件) 
 //   通过 make PUBLISHER_PAYLOAD_LEN=256 可测满载场景
-//   最小 27 字节（头部长度）
+//   最小 27 字节 (头部长度) 
 // ============================================================
 #ifndef PUBLISHER_PAYLOAD_LEN
   // [PARAM] 默认跟随符号大小。若写死 256，则把 SYMBOL_BYTES 调大之后压测载荷
@@ -38,14 +38,14 @@ Publisher::Publisher(Broker& broker,
     , rate_per_sec_(rate_per_sec)
     , thread_id_(thread_id)
     , running_(false) {
-    // 无论编解码开没开，都要打一次实际生效状态（内部保证只打一次）
+    // 无论编解码开没开，都要打一次实际生效状态 (内部保证只打一次) 
     MsgCodec::reportConfig();
 
 #if ZSTD_ENABLE
     // 构造函数在 main 线程里跑，失败直接退出 = 启动失败
     codec_.reset(new MsgCodec());
     if (!codec_->init(CODEC_DICT_PATH, CODEC_DICT_ID, CODEC_LEVEL)) {
-        LOG_ERROR("[BOOT] 编解码层初始化失败（字典缺失或 dictID 不一致），进程退出");
+        LOG_ERROR("[BOOT] 编解码层初始化失败 (字典缺失或 dictID 不一致) ，进程退出");
         std::exit(1);
     }
 #endif
@@ -100,15 +100,15 @@ void Publisher::run() {
     // [TEST] payload 布局：
     //   [13B ms timestamp]-[MSG-][8B seq]|<DATA_LEN 字节业务负载>
     //
-    //   头部保留了原有的可解析字段（timestamp + seq），
+    //   头部保留了原有的可解析字段 (timestamp + seq) ，
     //   接收端可以：
     //     - 从 timestamp 测量端到端延迟
     //     - 从 seq 做去重、缺口检测
     //     - 从负载区用相同算法重建"预期内容"，做完整性校验
     //
     //   负载区内容由 seq 经 SplitMix64 派生，保证：
-    //     - 每条消息内容不同（接收端可校验，编译器无法常量化）
-    //     - 完全确定（接收端可重建）
+    //     - 每条消息内容不同 (接收端可校验，编译器无法常量化) 
+    //     - 完全确定 (接收端可重建) 
     //     - 长度精确可控
     // ============================================================
     constexpr int HEADER_LEN = 27;   // 13 + 1 + 4 + 8 + 1
@@ -128,9 +128,9 @@ void Publisher::run() {
 
 #if SERIALIZE_ENABLE
     // [SER] 业务结构体。
-    //   text 长度 = 原 payload 负载区长度（DATA_LEN = 229），保证压测吞吐可比。
+    //   text 长度 = 原 payload 负载区长度 (DATA_LEN = 229) ，保证压测吞吐可比。
     //
-    //   实测开销（启动预检会打出来）：
+    //   实测开销 (启动预检会打出来) ：
     //     信封 2 (tag + type) + body 头 3 + seq 4 + ts 11 + text 232 = 252 字节
     //   上限 MAX_MSG_SIZE = 256，所以余量只有 4 字节，不是 26 字节。
     //
@@ -141,13 +141,13 @@ void Publisher::run() {
     //                                    只是延迟变大、片数变多；
     //       ENABLE_MSG_FRAGMENTATION=0 → Broker::publish 直接丢弃 + 节流日志。
     //     两种情况都是"跑到某个时刻才开始"，最难查，所以预检必须留着。
-    //   预检用 ~0ULL 时间戳（10 字节 varint）试编，比真实值还保守 4 字节。
+    //   预检用 ~0ULL 时间戳 (10 字节 varint) 试编，比真实值还保守 4 字节。
     PubMsg msg;
     msg.text.reserve(static_cast<size_t>(DATA_LEN));
 #endif
 
 #if SERIALIZE_ENABLE
-    // [SER] 启动预检：用"最坏情况"试编一次（最大 seq + 全 1 时间戳 + 满长文本），
+    // [SER] 启动预检：用"最坏情况"试编一次 (最大 seq + 全 1 时间戳 + 满长文本) ，
     //   确认长度不会顶到 MAX_MSG_SIZE。
     //   放在循环外 → 热路径零开销；超了启动就失败，而不是跑到一半开始丢消息。
     {
@@ -159,7 +159,7 @@ void Publisher::run() {
         const size_t worst = bus::encodeMsg(MSG_TYPE_PUB, probe, tmp);
         if (worst > MAX_MSG_SIZE) {
             LOG_ERROR("Publisher[%d] TLV 最坏长度 %zu > MAX_MSG_SIZE=%u，"
-                      "请缩短 Publisher 的负载区（HEADER_LEN + DATA_LEN）",
+                      "请缩短 Publisher 的负载区 (HEADER_LEN + DATA_LEN) ",
                       thread_id_, worst, (unsigned)MAX_MSG_SIZE);
             return;
         }
@@ -242,7 +242,7 @@ void Publisher::run() {
         //  src/slen 已由 4.5 按开关算好。
         // ============================================================
 
-        // 第 2 段：压缩（可选）。压不动时 codec 内部原样返回，这里不用管。
+        // 第 2 段：压缩 (可选) 。压不动时 codec 内部原样返回，这里不用管。
 #if ZSTD_ENABLE
         if (codec_ && codec_->compressEnabled()) {
             if (!codec_->pack(src, slen, enc)) {
@@ -272,7 +272,7 @@ void Publisher::run() {
             //
             //   参数说明：
             //     SLEEP_THRESHOLD_US = 20：20us 以下纯 spin，精度优于
-            //       任何 sleep 系统调用（usleep 调度误差约 10-20us）。
+            //       任何 sleep 系统调用 (usleep 调度误差约 10-20us) 。
             //     SLEEP_MARGIN_US = 10：sleep 时提前 10us 醒来，留出
             //       spin 收尾的窗口，避免 sleep 超时导致速率偏低。
             constexpr double SLEEP_THRESHOLD_US = 20.0;
